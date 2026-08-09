@@ -7,6 +7,9 @@ dist/
 build/
 coverage/
 .vite/
+artifacts/
+apps/desktop/src/assets/
+apps/desktop/public/icons.svg
 
 # Local environment and databases
 .env
@@ -27,4 +30,3 @@ __pycache__/
 .vscode/
 .DS_Store
 Thumbs.db
-

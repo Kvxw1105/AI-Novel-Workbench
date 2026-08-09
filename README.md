@@ -24,6 +24,14 @@
 创建小说 → 规划章节 → 生成候选 → 审阅 → Commit → 更新叙事状态
 ```
 
+目前 `apps/desktop` 已提供可交互的第一版产品外壳：
+
+- Project Library 与新建小说入口
+- Novel Workspace、正文编辑和双侧栏折叠
+- AI 流式续写演示与“玉牌轻碰”合成反馈音
+- 逐次审批 / 规则审批 / 全自动三种 Commit 策略
+- 四套主题与克制沉浸模式
+
 ## 文档
 
 - [开发规划方案](./AI_Novel_Workbench_开发规划方案_v0.1.md)
@@ -38,3 +46,19 @@ SQLite
 ```
 
 > 项目正在快速开发中，接口、目录和数据结构仍可能调整。
+
+## 本地运行
+
+需要 Node.js 20+ 与 pnpm：
+
+```bash
+pnpm install
+pnpm dev
+```
+
+生产构建与静态检查：
+
+```bash
+pnpm build
+pnpm lint
+```
