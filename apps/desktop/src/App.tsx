@@ -82,7 +82,13 @@ function App() {
     dispatch({ type: 'loadStarted' })
     try {
       const project = await apiClient.getProject(projectId)
-      dispatch({ type: 'projectSelected', project })
+      let stateSnapshot = null
+      try {
+        stateSnapshot = await apiClient.getProjectState(projectId)
+      } catch (error) {
+        if (!(error instanceof ApiError) || error.status !== 404) throw error
+      }
+      dispatch({ type: 'projectSelected', project, stateSnapshot })
       setView('workspace')
     } catch (error) {
       dispatch({ type: 'failed', message: messageFromError(error) })

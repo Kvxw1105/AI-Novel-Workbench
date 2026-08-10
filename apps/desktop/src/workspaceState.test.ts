@@ -37,6 +37,20 @@ const candidate: Candidate = {
 
 
 describe('workspace state', () => {
+  it('restores the latest narrative state with a reopened project', () => {
+    const snapshot = {
+      id: 'state-1', project_id: 'project-1', chapter_id: 'chapter-1',
+      chapter_revision: 2, created_at: '2026-08-10T00:02:00Z',
+      state: { chapter_revision: 2, word_count: 111, active_characters: [], introduced_facts: ['广播再次响起'] },
+    }
+
+    const selected = workspaceReducer(initialWorkspaceState, {
+      type: 'projectSelected', project, stateSnapshot: snapshot,
+    })
+
+    expect(selected.lastStateSnapshot).toEqual(snapshot)
+  })
+
   it('selects a persisted project and opens its Canon text', () => {
     const loaded = workspaceReducer(initialWorkspaceState, {
       type: 'projectsLoaded',

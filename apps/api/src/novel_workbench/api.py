@@ -90,6 +90,15 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
             raise _not_found("project", project_id)
         return asdict(project)
 
+    @app.get("/api/projects/{project_id}/state")
+    def get_project_state(project_id: str) -> dict[str, Any]:
+        if repository.get_project(project_id) is None:
+            raise _not_found("project", project_id)
+        snapshot = repository.get_latest_state(project_id)
+        if snapshot is None:
+            raise _not_found("narrative_state", project_id)
+        return asdict(snapshot)
+
     @app.patch("/api/chapters/{chapter_id}")
     def update_chapter(chapter_id: str, payload: ChapterUpdate) -> dict[str, Any]:
         try:

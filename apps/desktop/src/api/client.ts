@@ -4,6 +4,7 @@ import type {
   Chapter,
   ChapterUpdate,
   Health,
+  NarrativeStateSnapshot,
   Project,
   ProjectCreate,
 } from './types'
@@ -48,6 +49,8 @@ export function createApiClient(
     listProjects: () => request<Project[]>('/api/projects'),
     getProject: (projectId: string) =>
       request<Project>(`/api/projects/${projectId}`),
+    getProjectState: (projectId: string) =>
+      request<NarrativeStateSnapshot>(`/api/projects/${projectId}/state`),
     createProject: (project: ProjectCreate) =>
       request<Project>('/api/projects', {
         method: 'POST',

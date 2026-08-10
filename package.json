@@ -4,8 +4,10 @@
   "version": "0.1.0",
   "packageManager": "pnpm@11.16.0",
   "scripts": {
-    "dev": "pnpm --filter desktop dev",
+    "dev": "powershell -ExecutionPolicy Bypass -File scripts/dev.ps1",
+    "dev:web": "pnpm --filter desktop dev",
     "build": "pnpm --filter desktop build",
-    "lint": "pnpm --filter desktop lint"
+    "lint": "pnpm --filter desktop lint",
+    "test:web": "pnpm --filter desktop test --run"
   }
 }

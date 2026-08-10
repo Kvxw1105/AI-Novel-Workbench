@@ -25,7 +25,7 @@ export type WorkspaceState = {
 export type WorkspaceAction =
   | { type: 'loadStarted' }
   | { type: 'projectsLoaded'; projects: Project[] }
-  | { type: 'projectSelected'; project: Project }
+  | { type: 'projectSelected'; project: Project; stateSnapshot?: NarrativeStateSnapshot | null }
   | { type: 'projectCreated'; project: Project }
   | { type: 'draftChanged'; text: string }
   | { type: 'saveStarted' }
@@ -92,7 +92,9 @@ export function workspaceReducer(
         dirty: false,
         loading: false,
         pendingCandidate: null,
-        lastStateSnapshot: null,
+        lastStateSnapshot: action.type === 'projectSelected'
+          ? action.stateSnapshot ?? null
+          : null,
         error: null,
       }
     }

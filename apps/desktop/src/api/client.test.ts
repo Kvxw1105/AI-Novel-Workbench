@@ -97,6 +97,27 @@ describe('local creation API client', () => {
     )
   })
 
+  it('loads the latest narrative state when reopening a project', async () => {
+    const snapshot = {
+      id: 'state-1',
+      project_id: 'project-1',
+      chapter_id: 'chapter-1',
+      chapter_revision: 2,
+      state: { word_count: 111, active_characters: [], introduced_facts: ['广播再次响起'] },
+      created_at: '2026-08-10T00:02:00Z',
+    }
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(snapshot), { status: 200 }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    await expect(client.getProjectState('project-1')).resolves.toEqual(snapshot)
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://127.0.0.1:8765/api/projects/project-1/state',
+      expect.any(Object),
+    )
+  })
+
   it('surfaces structured API failures', async () => {
     const fetcher = vi.fn().mockResolvedValue(
       new Response(JSON.stringify({ detail: { code: 'stale_revision' } }), {

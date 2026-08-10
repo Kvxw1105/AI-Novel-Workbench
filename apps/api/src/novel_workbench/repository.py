@@ -222,6 +222,19 @@ class NovelRepository:
             ).fetchall()
         return tuple(_commit_from_row(row) for row in rows)
 
+    def get_latest_state(self, project_id: str) -> NarrativeStateSnapshot | None:
+        with self.database.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM narrative_state_snapshots
+                WHERE project_id = ?
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT 1
+                """,
+                (project_id,),
+            ).fetchone()
+        return _snapshot_from_row(row) if row is not None else None
+
     def accept_candidate(
         self,
         candidate_id: str,

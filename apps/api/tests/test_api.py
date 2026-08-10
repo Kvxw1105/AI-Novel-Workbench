@@ -101,3 +101,32 @@ def test_missing_resources_return_404(client):
 
     assert response.status_code == 404
     assert response.json()["detail"]["code"] == "not_found"
+
+
+def test_committed_canon_and_state_survive_api_restart(tmp_path: Path):
+    from novel_workbench.api import create_app
+
+    database_path = tmp_path / "restart.db"
+    with TestClient(create_app(database_path)) as first_client:
+        project = create_project(first_client)
+        chapter_id = project["chapters"][0]["id"]
+        candidate = first_client.post(
+            f"/api/chapters/{chapter_id}/candidates",
+            json={"instruction": "推进未知威胁"},
+        ).json()
+        accepted = first_client.post(
+            f"/api/candidates/{candidate['id']}/accept"
+        ).json()
+
+    with TestClient(create_app(database_path)) as restarted_client:
+        reloaded = restarted_client.get(f"/api/projects/{project['id']}")
+        state = restarted_client.get(f"/api/projects/{project['id']}/state")
+
+    assert reloaded.status_code == 200
+    assert reloaded.json()["chapters"][0]["canon_text"] == accepted["chapter"][
+        "canon_text"
+    ]
+    assert reloaded.json()["chapters"][0]["revision"] == 1
+    assert state.status_code == 200
+    assert state.json()["chapter_revision"] == 1
+    assert state.json()["state"]["word_count"] > 0
