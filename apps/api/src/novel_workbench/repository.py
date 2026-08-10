@@ -1,35 +1,20 @@
 from __future__ import annotations
 
+import json
 import sqlite3
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
 from .database import Database
-
-
-@dataclass(frozen=True)
-class Chapter:
-    id: str
-    project_id: str
-    number: int
-    title: str
-    canon_text: str
-    revision: int
-    created_at: str
-    updated_at: str
-
-
-@dataclass(frozen=True)
-class Project:
-    id: str
-    title: str
-    premise: str
-    genre: str
-    created_at: str
-    updated_at: str
-    chapters: tuple[Chapter, ...]
+from .models import (
+    AcceptResult,
+    Candidate,
+    Chapter,
+    Commit,
+    NarrativeStateSnapshot,
+    Project,
+)
 
 
 class RepositoryNotFoundError(LookupError):
@@ -59,6 +44,42 @@ def _chapter_from_row(row: sqlite3.Row) -> Chapter:
         revision=row["revision"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
+    )
+
+
+def _candidate_from_row(row: sqlite3.Row) -> Candidate:
+    return Candidate(
+        id=row["id"],
+        chapter_id=row["chapter_id"],
+        instruction=row["instruction"],
+        content=row["content"],
+        source_revision=row["source_revision"],
+        status=row["status"],
+        created_at=row["created_at"],
+        accepted_at=row["accepted_at"],
+    )
+
+
+def _commit_from_row(row: sqlite3.Row) -> Commit:
+    return Commit(
+        id=row["id"],
+        chapter_id=row["chapter_id"],
+        candidate_id=row["candidate_id"],
+        chapter_revision=row["chapter_revision"],
+        rollback_text=row["rollback_text"],
+        committed_text=row["committed_text"],
+        created_at=row["created_at"],
+    )
+
+
+def _snapshot_from_row(row: sqlite3.Row) -> NarrativeStateSnapshot:
+    return NarrativeStateSnapshot(
+        id=row["id"],
+        project_id=row["project_id"],
+        chapter_id=row["chapter_id"],
+        chapter_revision=row["chapter_revision"],
+        state=json.loads(row["state_json"]),
+        created_at=row["created_at"],
     )
 
 
@@ -162,3 +183,137 @@ class NovelRepository:
                 (now, chapter_id),
             )
         return self.get_chapter(chapter_id)
+
+    def create_candidate(
+        self,
+        *,
+        chapter_id: str,
+        instruction: str,
+        content: str,
+        source_revision: int,
+    ) -> Candidate:
+        candidate_id = str(uuid4())
+        now = _now()
+        with self.database.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO candidates
+                    (id, chapter_id, instruction, content, source_revision, status, created_at)
+                VALUES (?, ?, ?, ?, ?, 'pending', ?)
+                """,
+                (candidate_id, chapter_id, instruction, content, source_revision, now),
+            )
+        return self.get_candidate(candidate_id)
+
+    def get_candidate(self, candidate_id: str) -> Candidate:
+        with self.database.connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM candidates WHERE id = ?", (candidate_id,)
+            ).fetchone()
+        if row is None:
+            raise RepositoryNotFoundError(f"candidate {candidate_id} was not found")
+        return _candidate_from_row(row)
+
+    def list_commits(self, chapter_id: str) -> tuple[Commit, ...]:
+        with self.database.connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM commits WHERE chapter_id = ? ORDER BY chapter_revision",
+                (chapter_id,),
+            ).fetchall()
+        return tuple(_commit_from_row(row) for row in rows)
+
+    def accept_candidate(
+        self,
+        candidate_id: str,
+        *,
+        expected_chapter_revision: int,
+        state: dict[str, object],
+    ) -> AcceptResult:
+        commit_id = str(uuid4())
+        snapshot_id = str(uuid4())
+        now = _now()
+        with self.database.transaction() as connection:
+            candidate_row = connection.execute(
+                "SELECT * FROM candidates WHERE id = ?", (candidate_id,)
+            ).fetchone()
+            if candidate_row is None:
+                raise RepositoryNotFoundError(f"candidate {candidate_id} was not found")
+            candidate = _candidate_from_row(candidate_row)
+            if candidate.status != "pending":
+                raise RuntimeError(f"candidate {candidate_id} is already {candidate.status}")
+            chapter_row = connection.execute(
+                "SELECT * FROM chapters WHERE id = ?", (candidate.chapter_id,)
+            ).fetchone()
+            if chapter_row is None:
+                raise RepositoryNotFoundError(
+                    f"chapter {candidate.chapter_id} was not found"
+                )
+            chapter = _chapter_from_row(chapter_row)
+            if chapter.revision != expected_chapter_revision:
+                raise StaleRevisionError(
+                    expected_chapter_revision, chapter.revision
+                )
+            next_revision = chapter.revision + 1
+            connection.execute(
+                """
+                UPDATE chapters
+                SET canon_text = ?, revision = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (candidate.content, next_revision, now, chapter.id),
+            )
+            connection.execute(
+                "UPDATE candidates SET status = 'accepted', accepted_at = ? WHERE id = ?",
+                (now, candidate.id),
+            )
+            connection.execute(
+                """
+                INSERT INTO commits
+                    (id, chapter_id, candidate_id, chapter_revision, rollback_text, committed_text, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    commit_id,
+                    chapter.id,
+                    candidate.id,
+                    next_revision,
+                    chapter.canon_text,
+                    candidate.content,
+                    now,
+                ),
+            )
+            connection.execute(
+                """
+                INSERT INTO narrative_state_snapshots
+                    (id, project_id, chapter_id, chapter_revision, state_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    snapshot_id,
+                    chapter.project_id,
+                    chapter.id,
+                    next_revision,
+                    json.dumps(state, ensure_ascii=False),
+                    now,
+                ),
+            )
+            connection.execute(
+                "UPDATE projects SET updated_at = ? WHERE id = ?",
+                (now, chapter.project_id),
+            )
+        with self.database.connect() as connection:
+            commit_row = connection.execute(
+                "SELECT * FROM commits WHERE id = ?", (commit_id,)
+            ).fetchone()
+            snapshot_row = connection.execute(
+                "SELECT * FROM narrative_state_snapshots WHERE id = ?",
+                (snapshot_id,),
+            ).fetchone()
+        if commit_row is None or snapshot_row is None:
+            raise RuntimeError("accepted candidate records could not be loaded")
+        return AcceptResult(
+            chapter=self.get_chapter(chapter.id),
+            candidate=self.get_candidate(candidate.id),
+            commit=_commit_from_row(commit_row),
+            state_snapshot=_snapshot_from_row(snapshot_row),
+        )

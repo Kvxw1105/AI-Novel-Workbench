@@ -29,6 +29,37 @@ CREATE TABLE IF NOT EXISTS chapters (
     updated_at TEXT NOT NULL,
     UNIQUE(project_id, number)
 );
+
+CREATE TABLE IF NOT EXISTS candidates (
+    id TEXT PRIMARY KEY,
+    chapter_id TEXT NOT NULL REFERENCES chapters(id) ON DELETE CASCADE,
+    instruction TEXT NOT NULL,
+    content TEXT NOT NULL,
+    source_revision INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('pending', 'accepted', 'rejected')),
+    created_at TEXT NOT NULL,
+    accepted_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS commits (
+    id TEXT PRIMARY KEY,
+    chapter_id TEXT NOT NULL REFERENCES chapters(id) ON DELETE CASCADE,
+    candidate_id TEXT NOT NULL UNIQUE REFERENCES candidates(id),
+    chapter_revision INTEGER NOT NULL,
+    rollback_text TEXT NOT NULL,
+    committed_text TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS narrative_state_snapshots (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    chapter_id TEXT NOT NULL REFERENCES chapters(id) ON DELETE CASCADE,
+    chapter_revision INTEGER NOT NULL,
+    state_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(chapter_id, chapter_revision)
+);
 """
 
 
@@ -61,4 +92,3 @@ class Database:
     def _initialize(self) -> None:
         with self.connect() as connection:
             connection.executescript(SCHEMA)
-
