@@ -9,6 +9,7 @@ build/
 coverage/
 .vite/
 artifacts/
+.runtime/
 apps/desktop/src/assets/
 apps/desktop/public/icons.svg
 

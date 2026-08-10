@@ -24,13 +24,14 @@
 创建小说 → 规划章节 → 生成候选 → 审阅 → Commit → 更新叙事状态
 ```
 
-目前 `apps/desktop` 已提供可交互的第一版产品外壳：
+目前已经打通第一条本地创作纵切：
 
-- Project Library 与新建小说入口
-- Novel Workspace、正文编辑和双侧栏折叠
-- AI 流式续写演示与“玉牌轻碰”合成反馈音
-- 逐次审批 / 规则审批 / 全自动三种 Commit 策略
-- 四套主题与克制沉浸模式
+- Project Library 从 SQLite 读取与创建真实项目
+- Novel Workspace 自动保存正文，并使用 revision 防止覆盖新版本
+- 可替换 Model Adapter 生成独立 Candidate，不直接修改 Canon
+- 显式 Accept 原子写入 Canon、Commit、回滚文本与 Narrative State
+- FastAPI 重启后仍能恢复项目、正文 revision 与最新状态快照
+- 保留四套主题、克制沉浸模式和“玉牌轻碰”合成反馈音
 
 ## 文档
 
@@ -49,16 +50,34 @@ SQLite
 
 ## 本地运行
 
-需要 Node.js 20+ 与 pnpm：
+需要 Node.js 20+、pnpm 与 Python 3.12+。首次运行：
 
-```bash
+```powershell
 pnpm install
+python -m venv apps/api/.venv
+apps/api/.venv/Scripts/python.exe -m pip install -r apps/api/requirements-dev.txt
 pnpm dev
 ```
+
+启动后访问：
+
+- Web：`http://127.0.0.1:5173`
+- 本地 API：`http://127.0.0.1:8765`
+- API 文档：`http://127.0.0.1:8765/docs`
+
+停止开发服务：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/stop-dev.ps1
+```
+
+默认数据库位于 `data/workbench.db`，已被 Git 忽略。模型供应商配置与密钥不会写入数据库；当前默认使用无需密钥的 `deterministic-local` 适配器。
 
 生产构建与静态检查：
 
 ```bash
+apps/api/.venv/Scripts/python.exe -m pytest apps/api/tests -q
+pnpm test:web
 pnpm build
 pnpm lint
 ```
