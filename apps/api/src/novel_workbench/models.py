@@ -118,3 +118,54 @@ class BlueprintAcceptResult:
     blueprint: Blueprint
     candidate: BlueprintCandidate
 
+
+@dataclass(frozen=True)
+class CandidateContext:
+    """Per-candidate record of the batch it was generated in."""
+
+    candidate_id: str
+    batch_fingerprint: str
+    index_in_batch: int
+    requested_count: int
+    provider_name: str
+    calls_made: int
+    instruction: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class CandidateMetrics:
+    """Persisted mechanical evaluation outcome for one candidate."""
+
+    candidate_id: str
+    evaluator_version: str
+    dimensions_json: str
+    issues_json: str
+    overall_score: float
+    is_heuristic: bool
+    disclaimer: str
+    evaluated_at: str
+
+
+@dataclass(frozen=True)
+class BatchGenerationResult:
+    """Outcome of a multi-candidate generation batch."""
+
+    chapter: Chapter
+    source_revision: int
+    requested_count: int
+    calls_made: int
+    provider_name: str
+    batch_fingerprint: str
+    candidates: tuple[tuple[Candidate, CandidateContext, CandidateMetrics | None], ...]
+    warnings: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class CandidateListItem:
+    """A candidate with its optional batch context and evaluation metrics."""
+
+    candidate: Candidate
+    context: CandidateContext | None
+    metrics: CandidateMetrics | None
+

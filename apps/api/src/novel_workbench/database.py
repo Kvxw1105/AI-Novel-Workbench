@@ -89,6 +89,30 @@ CREATE TABLE IF NOT EXISTS blueprints (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS candidate_contexts (
+    id TEXT PRIMARY KEY,
+    candidate_id TEXT NOT NULL UNIQUE REFERENCES candidates(id) ON DELETE CASCADE,
+    batch_fingerprint TEXT NOT NULL,
+    index_in_batch INTEGER NOT NULL,
+    requested_count INTEGER NOT NULL,
+    provider_name TEXT NOT NULL,
+    calls_made INTEGER NOT NULL,
+    instruction TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS candidate_metrics (
+    id TEXT PRIMARY KEY,
+    candidate_id TEXT NOT NULL UNIQUE REFERENCES candidates(id) ON DELETE CASCADE,
+    evaluator_version TEXT NOT NULL,
+    dimensions_json TEXT NOT NULL,
+    issues_json TEXT NOT NULL,
+    overall_score REAL NOT NULL,
+    is_heuristic INTEGER NOT NULL,
+    disclaimer TEXT NOT NULL,
+    evaluated_at TEXT NOT NULL
+);
 """
 
 

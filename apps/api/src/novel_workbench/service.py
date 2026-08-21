@@ -1,19 +1,25 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from typing import Any, Protocol
 
 from pydantic import ValidationError
 
+from . import adapters
+from .evaluation import CandidateEvaluator
 from .models import (
     AcceptResult,
+    BatchGenerationResult,
     Blueprint,
     BlueprintAcceptResult,
     BlueprintCandidate,
     BlueprintChapterPlan,
     BlueprintCharacter,
     Candidate,
+    CandidateContext,
+    CandidateMetrics,
     Chapter,
 )
 from .repository import NovelRepository, RepositoryNotFoundError, StaleRevisionError
@@ -195,6 +201,22 @@ class StaleBlueprintCandidateError(RuntimeError):
         )
 
 
+class BatchModelRequestError(Exception):
+    """A provider request failed partway through a candidate batch.
+
+    Carries how many provider calls were attempted before the failure so the
+    API can report ``calls_attempted`` without leaking upstream details. The
+    service purges the batch's already-created candidates before raising this.
+    """
+
+    def __init__(self, *, calls_attempted: int, cause: BaseException) -> None:
+        self.calls_attempted = calls_attempted
+        self.cause = cause
+        super().__init__(
+            f"model request failed after {calls_attempted} provider call(s)"
+        )
+
+
 class CreationService:
     def __init__(
         self,
@@ -202,10 +224,12 @@ class CreationService:
         model_adapter: ModelAdapter,
         *,
         state_extractor: StateExtractor | None = None,
+        evaluator: CandidateEvaluator | None = None,
     ) -> None:
         self.repository = repository
         self.model_adapter = model_adapter
         self.state_extractor = state_extractor or BasicNarrativeStateExtractor()
+        self.evaluator = evaluator or CandidateEvaluator()
 
     @staticmethod
     def _blueprint_context(blueprint: Blueprint, chapter_number: int) -> str:
@@ -230,13 +254,22 @@ class CreationService:
                 break
         return "；".join(segments)
 
-    def generate_candidate(self, chapter_id: str, instruction: str) -> Candidate:
-        chapter = self.repository.get_chapter(chapter_id)
+    def _resolve_instruction(self, chapter: Chapter, instruction: str) -> str:
+        """Merge applied-blueprint context into the instruction, deterministically.
+
+        Shared by the single-candidate and batch paths so both feed the adapter
+        byte-identical prompts for the same chapter and instruction.
+        """
         blueprint = self.repository.get_applied_blueprint(chapter.project_id)
         if blueprint is not None:
-            instruction = (
+            return (
                 f"{self._blueprint_context(blueprint, chapter.number)}\n{instruction}"
             )
+        return instruction
+
+    def generate_candidate(self, chapter_id: str, instruction: str) -> Candidate:
+        chapter = self.repository.get_chapter(chapter_id)
+        instruction = self._resolve_instruction(chapter, instruction)
         continuation = self.model_adapter.generate(
             chapter=chapter, instruction=instruction
         )
@@ -246,6 +279,94 @@ class CreationService:
             instruction=instruction,
             content=proposed_canon,
             source_revision=chapter.revision,
+        )
+
+    def generate_candidates_batch(
+        self, chapter_id: str, instruction: str, count: int
+    ) -> BatchGenerationResult:
+        """Generate ``count`` alternative candidates with mechanical scores.
+
+        Semantics:
+        - Exactly ``count`` provider calls, one per candidate, never more and
+          never retried (adapters.py has no retry; this must not add one).
+        - A provider failure at call ``i`` purges every candidate already
+          created for this batch and raises :class:`BatchModelRequestError`
+          reporting ``calls_attempted = i + 1``. A configuration error on the
+          very first call propagates unwrapped (api maps it to 503).
+        - On success ``calls_made`` equals ``count`` on both the batch result
+          and every per-candidate context row.
+        - Evaluation runs per candidate but never fails the batch: any
+          evaluator exception is recorded as a warning and the candidate keeps
+          ``metrics = None``.
+        """
+        chapter = self.repository.get_chapter(chapter_id)
+        instruction = self._resolve_instruction(chapter, instruction)
+        provider_name = self.model_adapter.provider_name
+        batch_fingerprint = hashlib.sha256(
+            f"{chapter.id}|{chapter.revision}|{instruction}|{provider_name}|{count}".encode(
+                "utf-8"
+            )
+        ).hexdigest()[:16]
+        candidates: list[tuple[Candidate, CandidateContext, CandidateMetrics | None]] = []
+        warnings: list[str] = []
+        for index in range(count):
+            try:
+                continuation = self.model_adapter.generate(
+                    chapter=chapter, instruction=instruction
+                )
+            except adapters.ModelConfigurationError as error:
+                if index == 0:
+                    raise
+                self.repository.delete_candidates(
+                    tuple(item[0].id for item in candidates)
+                )
+                raise BatchModelRequestError(
+                    calls_attempted=index + 1, cause=error
+                ) from error
+            except adapters.ModelRequestError as error:
+                self.repository.delete_candidates(
+                    tuple(item[0].id for item in candidates)
+                )
+                raise BatchModelRequestError(
+                    calls_attempted=index + 1, cause=error
+                ) from error
+            proposed_canon = f"{chapter.canon_text}{continuation}"
+            candidate = self.repository.create_candidate(
+                chapter_id=chapter.id,
+                instruction=instruction,
+                content=proposed_canon,
+                source_revision=chapter.revision,
+            )
+            context = self.repository.create_candidate_context(
+                candidate_id=candidate.id,
+                batch_fingerprint=batch_fingerprint,
+                index_in_batch=index,
+                requested_count=count,
+                provider_name=provider_name,
+                calls_made=count,
+                instruction=instruction,
+            )
+            metrics = None
+            try:
+                result = self.evaluator.evaluate(
+                    continuation=continuation, instruction=instruction
+                )
+                metrics = self.repository.create_candidate_metrics(
+                    candidate_id=candidate.id, result=result
+                )
+            except Exception as error:  # noqa: BLE001 - evaluation never fails generation
+                warnings.append(f"评价器运行失败：{error.__class__.__name__}")
+                metrics = None
+            candidates.append((candidate, context, metrics))
+        return BatchGenerationResult(
+            chapter=chapter,
+            source_revision=chapter.revision,
+            requested_count=count,
+            calls_made=count,
+            provider_name=provider_name,
+            batch_fingerprint=batch_fingerprint,
+            candidates=tuple(candidates),
+            warnings=tuple(warnings),
         )
 
     def accept_candidate(self, candidate_id: str) -> AcceptResult:

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useReducer, useState } from 'react'
+import { useCallback, useEffect, useReducer, useRef, useState } from 'react'
 import {
   AlertCircle, ArrowLeft, BookOpen, Bot, ChevronDown, CircleCheck, FileText,
   Focus, GitCommitHorizontal, Library, LoaderCircle, Menu, Network, PenLine,
@@ -7,7 +7,7 @@ import {
 } from 'lucide-react'
 
 import { ApiError, apiClient } from './api/client'
-import type { Blueprint, Candidate, Chapter, Project, ProjectCreate } from './api/types'
+import type { Blueprint, CandidateBatch, Chapter, Project, ProjectCreate } from './api/types'
 import {
   createNextChapterFlow,
   flushDirtyDraft,
@@ -32,6 +32,14 @@ const themes: Array<{ id: Theme; name: string; colors: string[] }> = [
 ]
 
 
+const metricStatusLabel: Record<'pass' | 'warn' | 'fail' | 'na', string> = {
+  pass: '通过',
+  warn: '警告',
+  fail: '未达标',
+  na: '不适用',
+}
+
+
 function App() {
   const [view, setView] = useState<View>('library')
   const [theme, setTheme] = useState<Theme>('ink')
@@ -44,6 +52,10 @@ function App() {
   const [blueprintOpen, setBlueprintOpen] = useState(false)
   const [creating, setCreating] = useState(false)
   const [state, dispatch] = useReducer(workspaceReducer, initialWorkspaceState)
+  const [batchCount, setBatchCount] = useState<2 | 3>(2)
+  // Monotonic epoch handed to the reducer so a late response of an older
+  // batch generation can never overwrite a newer one.
+  const batchEpochRef = useRef(0)
   const chapter = state.activeProject?.chapters.find(
     item => item.id === state.activeChapterId,
   ) ?? state.activeProject?.chapters[0] ?? null
@@ -141,34 +153,62 @@ function App() {
     return () => window.clearTimeout(timer)
   }, [chapter, saveDraft, state.dirty, state.draftText])
 
-  const generateCandidate = async () => {
+  const generateCandidatesBatch = async () => {
     let currentChapter = chapter
     if (!currentChapter) return
     if (state.dirty) currentChapter = await saveDraft()
     if (!currentChapter) return
-    dispatch({ type: 'candidateGenerationStarted' })
+    batchEpochRef.current += 1
+    const epoch = batchEpochRef.current
+    dispatch({ type: 'candidateBatchStarted', chapterId: currentChapter.id, epoch })
     try {
-      const candidate = await apiClient.generateCandidate(
+      const batch = await apiClient.generateCandidates(
         currentChapter.id,
         '推进未知威胁，并保持当前视角与克制悬疑语气',
+        batchCount,
       )
-      dispatch({ type: 'candidateGenerated', candidate })
+      dispatch({ type: 'candidateBatchGenerated', chapterId: currentChapter.id, batch, epoch })
       playTile()
     } catch (error) {
       dispatch({ type: 'failed', message: messageFromError(error) })
     }
   }
 
-  const acceptCandidate = async () => {
-    if (!state.pendingCandidate || state.dirty) return
+  const acceptSelectedCandidate = async () => {
+    const selected = state.candidateBatch?.candidates.find(
+      candidate => candidate.id === state.selectedCandidateId,
+    )
+    if (!selected || state.dirty) return
     dispatch({ type: 'candidateAcceptanceStarted' })
     try {
-      const result = await apiClient.acceptCandidate(state.pendingCandidate.id)
+      const result = await apiClient.acceptCandidate(selected.id)
       dispatch({ type: 'candidateAccepted', result })
       playTile()
     } catch (error) {
       dispatch({ type: 'failed', message: messageFromError(error) })
     }
+  }
+
+  const discardCandidate = async (candidateId: string) => {
+    if (!chapter) return
+    // The rejection is fired against the server; the local removal is
+    // optimistic and dispatched only on success.
+    try {
+      await apiClient.rejectCandidate(candidateId)
+    } catch (error) {
+      dispatch({ type: 'failed', message: messageFromError(error) })
+      // 404/409 mean the candidate is already gone or no longer pending
+      // server-side, so the grid should still drop it to stay in sync.
+      if (error instanceof ApiError && (error.status === 404 || error.status === 409)) {
+        dispatch({ type: 'candidateDiscarded', candidateId, chapterId: chapter.id })
+      }
+      return
+    }
+    dispatch({ type: 'candidateDiscarded', candidateId, chapterId: chapter.id })
+  }
+
+  const selectCandidate = (candidateId: string) => {
+    dispatch({ type: 'candidateBatchSelectionChanged', candidateId })
   }
 
   const switchChapter = useCallback(async (chapterId: string) => {
@@ -235,12 +275,16 @@ function App() {
         dirty={state.dirty}
         generating={state.generating}
         accepting={state.accepting}
-        pendingCandidate={state.pendingCandidate}
+        candidateBatch={state.candidateBatch}
+        selectedCandidateId={state.selectedCandidateId}
+        batchCount={batchCount}
+        setBatchCount={setBatchCount}
         lastState={state.lastStateSnapshot}
         error={state.error}
-        onGenerate={generateCandidate}
-        onAccept={acceptCandidate}
-        onDiscard={() => dispatch({ type: 'candidateCleared' })}
+        onGenerate={() => void generateCandidatesBatch()}
+        onAccept={() => void acceptSelectedCandidate()}
+        onDiscardCandidate={discardCandidate}
+        onSelectCandidate={selectCandidate}
         onOpenBlueprint={() => setBlueprintOpen(true)}
         appliedBlueprint={state.appliedBlueprint}
         onSwitchChapter={(chapterId) => void switchChapter(chapterId)}
@@ -354,13 +398,17 @@ type WorkspaceProps = {
   dirty: boolean
   generating: boolean
   accepting: boolean
-  pendingCandidate: Candidate | null
+  candidateBatch: CandidateBatch | null
+  selectedCandidateId: string | null
+  batchCount: 2 | 3
+  setBatchCount: (value: 2 | 3) => void
   appliedBlueprint: Blueprint | null
   lastState: { chapter_revision: number; state: { word_count: number; introduced_facts: string[] } } | null
   error: string | null
   onGenerate: () => void
   onAccept: () => void
-  onDiscard: () => void
+  onDiscardCandidate: (candidateId: string) => void
+  onSelectCandidate: (candidateId: string) => void
   onOpenBlueprint: () => void
   onSwitchChapter: (chapterId: string) => void
   onCreateChapter: () => void
@@ -369,7 +417,13 @@ type WorkspaceProps = {
 
 
 function Workspace(props: WorkspaceProps) {
-  const candidateAddition = props.pendingCandidate?.content.slice(props.chapter.canon_text.length) ?? ''
+  const batch = props.candidateBatch
+  const selectedCandidate = batch?.candidates.find(
+    candidate => candidate.id === props.selectedCandidateId,
+  ) ?? null
+  const selectedAddition = selectedCandidate
+    ? selectedCandidate.content.slice(props.chapter.canon_text.length).trim() || selectedCandidate.content
+    : ''
   const saveLabel = props.saving ? '保存中…' : props.dirty ? '等待保存' : `已保存 · r${props.chapter.revision}`
   return <section className="workspace">
     <header className="workspace-header"><div className="workspace-title"><button className="icon-button" onClick={props.onBack} aria-label="返回作品库"><ArrowLeft size={17} /></button><Brand /><span className="divider" /><div><b>{props.project.title}</b><small>第 {props.chapter.number} 章 · {props.chapter.title}</small></div></div><div className="workspace-tools"><span className={`save-state ${props.dirty ? 'dirty' : ''}`}><i />{saveLabel}</span><ThemeMenu theme={props.theme} setTheme={props.setTheme} /><button className={`ghost-button ${props.sound ? 'active' : ''}`} onClick={() => props.setSound(!props.sound)}>{props.sound ? <Volume2 size={15} /> : <VolumeX size={15} />}玉牌轻碰</button><button className={`focus-button ${props.immersive ? 'active' : ''}`} onClick={() => props.setImmersive(!props.immersive)}><Focus size={16} />{props.immersive ? '退出沉浸' : '沉浸模式'}</button></div></header>
@@ -378,14 +432,19 @@ function Workspace(props: WorkspaceProps) {
       {!props.leftOpen && <button className="rail-toggle left" onClick={() => props.setLeftOpen(true)} aria-label="展开左栏"><Menu size={16} /></button>}
       <article className="manuscript-area"><div className="paper"><div className="chapter-kicker">{props.project.genre || '未定类型'} · CANON</div><input className="chapter-title" value={`第${props.chapter.number}章　${props.chapter.title}`} readOnly aria-label="章节标题" /><div className="chapter-rule"><span /><i>{props.chapter.number}</i><span /></div><textarea value={props.draftText} onChange={event => props.onDraftChange(event.target.value)} spellCheck={false} aria-label="正文编辑器" placeholder="从这里写下第一句话……" /><div className="paper-footer"><span>{props.draftText.replace(/\s/g, '').length} 字</span><span>SQLite revision {props.chapter.revision}</span></div></div>{props.generating && <div className="stream-indicator"><span className="stream-orb" /><div><b>AI 正在生成候选</b><small>Canon 保持不变 · 正在读取当前章节上下文</small></div></div>}</article>
       {!props.rightOpen && <button className="rail-toggle right" onClick={() => props.setRightOpen(true)} aria-label="展开右栏"><Bot size={16} /></button>}
-      <aside className="right-sidebar"><div className="inspector-title"><div><span className="agent-mark"><Bot size={16} /></span><span><b>AI 创作副驾</b><small>{props.generating ? '正在生成候选…' : props.pendingCandidate ? '候选等待审阅' : '本地模型已就绪'}</small></span></div><button className="icon-button" onClick={() => props.setRightOpen(false)}><X size={16} /></button></div>
+      <aside className="right-sidebar"><div className="inspector-title"><div><span className="agent-mark"><Bot size={16} /></span><span><b>AI 创作副驾</b><small>{props.generating ? '正在生成候选…' : props.candidateBatch ? '候选等待审阅' : '本地模型已就绪'}</small></span></div><button className="icon-button" onClick={() => props.setRightOpen(false)}><X size={16} /></button></div>
         {props.error && <div className="inspector-error"><AlertCircle size={14} />{props.error}</div>}
         <div className="context-card"><div><span>CONTEXT PACK</span><small>revision {props.chapter.revision}</small></div><div className="context-tags"><i>{props.project.genre || '类型待定'}</i><i>第 {props.chapter.number} 章</i><i>{props.draftText.replace(/\s/g, '').length} 字 Canon</i><i>本地 SQLite</i>{props.appliedBlueprint && <i className="blueprint-badge">蓝图 v{props.appliedBlueprint.revision}</i>}</div></div>
-        {props.pendingCandidate ? <div className="candidate-review"><div className="candidate-heading"><span>CANDIDATE</span><small>基于 r{props.pendingCandidate.source_revision}</small></div><p>{candidateAddition.trim() || props.pendingCandidate.content}</p><div className="candidate-note">这段内容尚未进入正文。采纳会生成 Commit、回滚文本和 Narrative State。</div><div className="candidate-actions"><button className="secondary-button" onClick={props.onDiscard}>放弃候选</button><button className="primary-button" disabled={props.accepting || props.dirty} onClick={props.onAccept}>{props.accepting ? <LoaderCircle className="spin" size={15} /> : <GitCommitHorizontal size={15} />}{props.dirty ? '等待正文保存' : '采纳为正文'}</button></div></div> : <><div className="agent-section"><p>下一步建议</p><div className="suggestion"><span>01</span><div><b>推进未知威胁</b><small>让声音来源靠近，但暂不揭示实体。</small></div></div><div className="suggestion"><span>02</span><div><b>保持当前视角</b><small>候选继承现有正文与章节 revision。</small></div></div></div><div className="agent-section"><p>导演授权</p><div className="segmented">{([['manual','逐次审批'],['rules','规则审批'],['auto','全自动']] as const).map(([id, label]) => <button key={id} className={props.commitMode === id ? 'active' : ''} onClick={() => props.setCommitMode(id)}>{label}</button>)}</div><small className="mode-help">当前纵切强制保留“候选 → 采纳”边界；自动审批将在规则引擎接入后生效。</small></div></>}
-        <div className="agent-run"><button className="primary-button" disabled={props.generating || Boolean(props.pendingCandidate)} onClick={props.onGenerate}>{props.generating ? <><LoaderCircle className="spin" size={16} />生成中</> : <><Play size={16} />生成续写候选</>}</button><div className="model-badge"><i />deterministic-local · 可替换适配器</div></div>
+        {batch && batch.candidates.length > 0 ? <div className="candidate-review"><div className="candidate-heading"><span>候选</span><small>{batch.candidates.length} 个待审</small></div><div className="candidate-grid">{batch.candidates.map(candidate => {
+          const selected = candidate.id === props.selectedCandidateId
+          const addition = candidate.content.slice(props.chapter.canon_text.length).trim() || candidate.content
+          const metrics = candidate.metrics
+          return <article key={candidate.id} className={`candidate-card ${selected ? 'selected' : ''}`} aria-label={`候选 ${candidate.index_in_batch + 1}/${batch.requested_count}`}><div className="candidate-card-head"><span>候选 {candidate.index_in_batch + 1}/{batch.requested_count}</span><small>基于 r{candidate.source_revision}</small></div>{metrics ? <div className="metrics-box"><small className="metrics-disclaimer">{metrics.disclaimer}</small><div className="metrics-chips">{metrics.dimensions.map(dimension => <span key={dimension.name} className={`metric-chip ${dimension.status}`}>{dimension.name} {dimension.score}（{metricStatusLabel[dimension.status]}）</span>)}</div><div className="issues-list"><b>主要问题</b>{metrics.issues.length > 0 ? metrics.issues.map(issue => <span key={issue}>· {issue}</span>) : <span>未发现明显机械问题</span>}</div></div> : <small className="metrics-disclaimer metrics-empty">无质量评价（评价器未运行）</small>}<p className="candidate-content">{addition}</p><div className="candidate-card-actions">{selected ? <button className="select-button selected" disabled aria-label={`候选 ${candidate.index_in_batch + 1} 已选择`}>已选择</button> : <button className="select-button" onClick={() => props.onSelectCandidate(candidate.id)} aria-label={`选择候选 ${candidate.index_in_batch + 1}`}>选择</button>}<button className="discard-button" onClick={() => props.onDiscardCandidate(candidate.id)} aria-label={`放弃候选 ${candidate.index_in_batch + 1}`}>放弃</button></div></article>
+        })}</div><div className="candidate-actions"><button className="primary-button" disabled={!props.selectedCandidateId || props.accepting || props.dirty} onClick={props.onAccept}>{props.accepting ? <><LoaderCircle className="spin" size={15} />采纳中</> : <><GitCommitHorizontal size={15} />{props.dirty ? '等待正文保存' : '采纳所选为正文'}</>}</button></div><div className="batch-warnings"><span>已调用 {batch.calls_made} 次 · Provider: {batch.provider_name}</span>{batch.warnings.map(warning => <small key={warning}>· {warning}</small>)}</div></div> : <><div className="agent-section"><p>下一步建议</p><div className="suggestion"><span>01</span><div><b>推进未知威胁</b><small>让声音来源靠近，但暂不揭示实体。</small></div></div><div className="suggestion"><span>02</span><div><b>保持当前视角</b><small>候选继承现有正文与章节 revision。</small></div></div></div><div className="agent-section"><p>导演授权</p><div className="segmented">{([['manual','逐次审批'],['rules','规则审批'],['auto','全自动']] as const).map(([id, label]) => <button key={id} className={props.commitMode === id ? 'active' : ''} onClick={() => props.setCommitMode(id)}>{label}</button>)}</div><small className="mode-help">当前纵切强制保留“候选 → 采纳”边界；自动审批将在规则引擎接入后生效。</small></div></>}
+        <div className="agent-run"><div className="count-selector" aria-label="选择生成候选数量">{([2, 3] as const).map(count => <button key={count} className={props.batchCount === count ? 'active' : ''} onClick={() => props.setBatchCount(count)}>{count} 个</button>)}</div><button className="primary-button" disabled={props.generating || Boolean(batch)} onClick={props.onGenerate}>{props.generating ? <><LoaderCircle className="spin" size={16} />生成中</> : <><Play size={16} />生成 {props.batchCount} 个续写候选</>}</button><p className="cost-note">{batch ? `本次已调用 ${batch.provider_name} ${batch.calls_made} 次 · 无重试 · 具体费用按供应商计费` : `将真实调用 Provider ${props.batchCount} 次 · 无隐式重试 · 费用按配置计费`}</p><div className="model-badge"><i />deterministic-local · 可替换适配器</div></div>
       </aside>
     </div>
-    <footer className="state-diff"><div><GitCommitHorizontal size={16} /><span><b>State Diff</b><small>{props.pendingCandidate ? '候选尚未进入 Canon' : props.lastState ? `revision ${props.lastState.chapter_revision} 已提交` : '等待第一次 Commit'}</small></span></div><div className="diff-items">{props.pendingCandidate ? <span><i className="plus">+</i>{candidateAddition.replace(/\s/g, '').length} 字待审内容</span> : props.lastState ? <><span><i className="plus">+</i>{props.lastState.state.word_count} 字 Canon</span><span><i>~</i>{props.lastState.state.introduced_facts[0] || '状态已更新'}</span></> : <span>暂无状态变更</span>}</div>{props.pendingCandidate && <button disabled={props.accepting || props.dirty} onClick={props.onAccept}>审阅并 Commit</button>}</footer>
+    <footer className="state-diff"><div><GitCommitHorizontal size={16} /><span><b>State Diff</b><small>{selectedCandidate ? `候选 ${selectedCandidate.index_in_batch + 1} 已选中 · 尚未进入 Canon` : batch ? '候选尚未进入 Canon' : props.lastState ? `revision ${props.lastState.chapter_revision} 已提交` : '等待第一次 Commit'}</small></span></div><div className="diff-items">{selectedCandidate ? <span><i className="plus">+</i>{selectedAddition.replace(/\s/g, '').length} 字待审内容</span> : batch ? <span><i>~</i>{batch.candidates.length} 个候选中</span> : props.lastState ? <><span><i className="plus">+</i>{props.lastState.state.word_count} 字 Canon</span><span><i>~</i>{props.lastState.state.introduced_facts[0] || '状态已更新'}</span></> : <span>暂无状态变更</span>}</div>{selectedCandidate && <button disabled={props.accepting || props.dirty} onClick={props.onAccept}>审阅并 Commit</button>}</footer>
   </section>
 }
 
