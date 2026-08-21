@@ -10,12 +10,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from . import adapters
+from .backup import BackupService
+from .backup_api import create_backup_router
 from .evaluation import metrics_to_dict
-<<<<<<< HEAD
-from .models import AppliedState
-=======
-from .models import CandidateContext
->>>>>>> f4182dd (fix: Pi review — switch abort, batch run id, bounded evaluator, CSRF guard)
+from .models import AppliedState, CandidateContext
+from .ops_api import create_ops_router
 from .repository import (
     NovelRepository,
     RepositoryNotFoundError,
@@ -167,7 +166,10 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
     app.state.repository = repository
     app.state.creation_service = service
     app.state.blueprint_service = blueprint_service
-    app.state.state_service = state_service
+app.state.state_service = state_service
+    backup_service = BackupService(repository.database)
+    app.include_router(create_ops_router(resolved_path, model_adapter))
+    app.include_router(create_backup_router(backup_service))
     app.add_middleware(
         CORSMiddleware,
         allow_origins=sorted(_ALLOWED_DEV_ORIGINS),
