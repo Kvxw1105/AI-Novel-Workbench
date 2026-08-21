@@ -1,12 +1,16 @@
 import type {
   AcceptResult,
+  AppliedState,
   Blueprint,
   BlueprintAcceptResult,
   BlueprintCandidate,
   Candidate,
   Chapter,
+  NarrativeState,
   NarrativeStateSnapshot,
   Project,
+  StateAcceptResult,
+  StateCandidate,
 } from './api/types'
 
 
@@ -25,6 +29,9 @@ export type WorkspaceState = {
   appliedBlueprint: Blueprint | null
   blueprintBusy: boolean
   lastStateSnapshot: NarrativeStateSnapshot | null
+  stateCandidates: StateCandidate[]
+  appliedState: AppliedState | null
+  stateBusy: boolean
   error: string | null
 }
 
@@ -50,6 +57,12 @@ export type WorkspaceAction =
   | { type: 'blueprintApplied'; projectId: string; result: BlueprintAcceptResult }
   | { type: 'blueprintDiscarded' }
   | { type: 'blueprintLoaded'; projectId: string; blueprint: Blueprint | null }
+  | { type: 'stateCandidatesLoaded'; projectId: string; candidates: StateCandidate[] }
+  | { type: 'appliedStateLoaded'; projectId: string; appliedState: AppliedState | null }
+  | { type: 'stateApplyStarted' }
+  | { type: 'stateApplied'; projectId: string; result: StateAcceptResult }
+  | { type: 'stateRejected'; projectId: string; candidateId: string }
+  | { type: 'stateCandidateCreated'; projectId: string; candidate: StateCandidate }
   | { type: 'failed'; message: string }
   | { type: 'errorCleared' }
 
@@ -69,6 +82,9 @@ export const initialWorkspaceState: WorkspaceState = {
   appliedBlueprint: null,
   blueprintBusy: false,
   lastStateSnapshot: null,
+  stateCandidates: [],
+  appliedState: null,
+  stateBusy: false,
   error: null,
 }
 
@@ -105,6 +121,24 @@ export async function createNextChapterFlow(
 }
 
 
+/** Switch to a chapter only after the current draft is flushed. Mirrors
+ *  createNextChapterFlow's flush-and-guard: a failed save (network, stale
+ *  revision, exception, ...) aborts before chapterSelected, so the current
+ *  chapter keeps its unsaved draft and dirty flag and the switch never
+ *  happens; only a successful flush (or a clean draft) moves on. */
+export async function switchChapterFlow(
+  chapterId: string,
+  dirty: boolean,
+  save: () => Promise<Chapter | null>,
+  dispatch: (action: WorkspaceAction) => void,
+): Promise<Chapter | null> {
+  const flushed = await flushDirtyDraft(dirty, save)
+  if (dirty && !flushed) return null
+  dispatch({ type: 'chapterSelected', chapterId })
+  return flushed
+}
+
+
 
 function withChapter(project: Project, chapter: Chapter): Project {
   return {
@@ -121,6 +155,13 @@ function replaceProject(projects: Project[], project: Project): Project[] {
   const exists = projects.some(current => current.id === project.id)
   if (!exists) return [project, ...projects]
   return projects.map(current => current.id === project.id ? project : current)
+}
+
+
+/** Prepend a state candidate to the newest-first list, replacing any
+ *  previous candidate with the same id (e.g. a re-generated one). */
+function prependStateCandidate(candidates: StateCandidate[], candidate: StateCandidate): StateCandidate[] {
+  return [candidate, ...candidates.filter(current => current.id !== candidate.id)]
 }
 
 
@@ -151,6 +192,9 @@ export function workspaceReducer(
         lastStateSnapshot: action.type === 'projectSelected'
           ? action.stateSnapshot ?? null
           : null,
+        stateCandidates: [],
+        appliedState: null,
+        stateBusy: false,
         error: null,
       }
     }
@@ -245,6 +289,16 @@ export function workspaceReducer(
       // An acceptance result for a chapter the user is no longer viewing is
       // applied to the library only, never to the current draft.
       const isActiveChapter = action.result.chapter.id === state.activeChapterId
+      // The auto-generated narrative state candidate is project-level data,
+      // so it joins the list regardless of the active chapter — but only for
+      // the project the accept actually happened in.
+      const stateCandidate = action.result.state_candidate
+        && action.result.chapter.project_id === state.activeProject?.id
+        ? action.result.state_candidate
+        : null
+      const stateCandidates = stateCandidate
+        ? prependStateCandidate(state.stateCandidates, stateCandidate)
+        : state.stateCandidates
       if (!isActiveChapter || !state.activeProject) {
         const libraryProject = state.projects
           .map(project =>
@@ -252,7 +306,13 @@ export function workspaceReducer(
               ? withChapter(project, action.result.chapter)
               : project,
           )
-        return { ...state, projects: libraryProject, accepting: false, error: null }
+        return {
+          ...state,
+          projects: libraryProject,
+          accepting: false,
+          stateCandidates,
+          error: null,
+        }
       }
       const project = withChapter(state.activeProject, action.result.chapter)
       return {
@@ -264,6 +324,7 @@ export function workspaceReducer(
         accepting: false,
         pendingCandidate: null,
         lastStateSnapshot: action.result.state_snapshot,
+        stateCandidates,
         error: null,
       }
     }
@@ -312,6 +373,58 @@ export function workspaceReducer(
       }
       return { ...state, appliedBlueprint: action.blueprint, blueprintBusy: false, error: null }
     }
+    case 'stateCandidatesLoaded': {
+      // A candidate list that resolves after the user switched projects must
+      // not paint the old project's candidates onto the current one.
+      if (action.projectId !== state.activeProject?.id) return state
+      return { ...state, stateCandidates: action.candidates, error: null }
+    }
+    case 'appliedStateLoaded': {
+      // Same ownership guard as stateCandidatesLoaded.
+      if (action.projectId !== state.activeProject?.id) return state
+      return { ...state, appliedState: action.appliedState, error: null }
+    }
+    case 'stateApplyStarted':
+      return { ...state, stateBusy: true, error: null }
+    case 'stateApplied': {
+      // A late accept response for a project the user has since left must not
+      // update the current project's applied state; only the busy flag resets.
+      if (action.projectId !== state.activeProject?.id) {
+        return { ...state, stateBusy: false, error: null }
+      }
+      return {
+        ...state,
+        appliedState: action.result.applied_state,
+        stateCandidates: state.stateCandidates.map(candidate =>
+          candidate.id === action.result.candidate.id ? action.result.candidate : candidate,
+        ),
+        stateBusy: false,
+        error: null,
+      }
+    }
+    case 'stateRejected': {
+      // Best-effort rejection answer: ignore it for a project the user left.
+      if (action.projectId !== state.activeProject?.id) return state
+      return {
+        ...state,
+        stateCandidates: state.stateCandidates.map(candidate =>
+          candidate.id === action.candidateId
+            ? { ...candidate, status: 'rejected' as const }
+            : candidate,
+        ),
+        error: null,
+      }
+    }
+    case 'stateCandidateCreated': {
+      // A regenerated candidate for a project the user has since left is not
+      // surfaced against the current project.
+      if (action.projectId !== state.activeProject?.id) return state
+      return {
+        ...state,
+        stateCandidates: prependStateCandidate(state.stateCandidates, action.candidate),
+        error: null,
+      }
+    }
     case 'failed':
       return {
         ...state,
@@ -320,9 +433,86 @@ export function workspaceReducer(
         generating: false,
         accepting: false,
         blueprintBusy: false,
+        stateBusy: false,
         error: action.message,
       }
     case 'errorCleared':
       return { ...state, error: null }
+  }
+}
+
+
+/** A narrative state is stale when the stored canonical fingerprint — every
+ *  chapter revision up to and including the source chapter, which the
+ *  extracted facts were derived from — no longer matches the project's
+ *  current Canon. Editing any earlier chapter therefore makes the state
+ *  stale. Applied states without a fingerprint (legacy rows) are never
+ *  treated as fresh. A missing applied state is never stale. */
+export function isAppliedStateStale(
+  applied: AppliedState | null,
+  project: Project | null,
+): boolean {
+  if (!applied) return false
+  const fingerprint = applied.canon_fingerprint
+  if (!fingerprint) return true
+  const current = new Map<string, number>(
+    (project?.chapters ?? []).map(chapter => [chapter.id, chapter.revision]),
+  )
+  return fingerprint.some(
+    ([chapterId, revision]) => current.get(chapterId) !== revision,
+  )
+}
+
+
+export type NarrativeStateDiff = {
+  characters: Array<{ name: string; before: string | null; after: string | null }>
+  addedWorldFacts: string[]
+  removedWorldFacts: string[]
+  addedPlotThreads: string[]
+  removedPlotThreads: string[]
+  addedForeshadows: string[]
+  removedForeshadows: string[]
+}
+
+
+function distinct(values: string[]): string[] {
+  return [...new Set(values)]
+}
+
+
+function addedItems(before: string[], after: string[]): string[] {
+  const beforeSet = new Set(before)
+  return distinct(after.filter(item => !beforeSet.has(item)))
+}
+
+
+function removedItems(before: string[], after: string[]): string[] {
+  const afterSet = new Set(after)
+  return distinct(before.filter(item => !afterSet.has(item)))
+}
+
+
+/** Character knowledge aligns by name (a missing side is null); string
+ *  lists are set-differenced with the added side keeping its order. */
+export function diffNarrativeState(
+  before: NarrativeState | null,
+  after: NarrativeState,
+): NarrativeStateDiff {
+  const names = distinct([
+    ...after.characters.map(character => character.name),
+    ...(before?.characters.map(character => character.name) ?? []),
+  ])
+  return {
+    characters: names.map(name => ({
+      name,
+      before: before?.characters.find(character => character.name === name)?.knowledge ?? null,
+      after: after.characters.find(character => character.name === name)?.knowledge ?? null,
+    })),
+    addedWorldFacts: addedItems(before?.world_facts ?? [], after.world_facts),
+    removedWorldFacts: removedItems(before?.world_facts ?? [], after.world_facts),
+    addedPlotThreads: addedItems(before?.plot_threads ?? [], after.plot_threads),
+    removedPlotThreads: removedItems(before?.plot_threads ?? [], after.plot_threads),
+    addedForeshadows: addedItems(before?.foreshadows ?? [], after.foreshadows),
+    removedForeshadows: removedItems(before?.foreshadows ?? [], after.foreshadows),
   }
 }

@@ -61,6 +61,55 @@ export type AcceptResult = {
   candidate: Candidate
   commit: Commit
   state_snapshot: NarrativeStateSnapshot
+  state_candidate: StateCandidate | null
+}
+
+export type NarrativeStateCharacter = {
+  name: string
+  knowledge: string
+}
+
+export type NarrativeState = {
+  characters: NarrativeStateCharacter[]
+  world_facts: string[]
+  plot_threads: string[]
+  foreshadows: string[]
+}
+
+export type StateCandidate = {
+  id: string
+  project_id: string
+  chapter_id: string
+  chapter_revision: number
+  source_commit_id: string | null
+  state: NarrativeState
+  status: CandidateStatus
+  created_at: string
+  accepted_at: string | null
+  /** Every Canon chapter revision up to (and including) the source chapter
+   *  the state was derived from; null marks a legacy pre-fingerprint row. */
+  canon_fingerprint: Array<[string, number]> | null
+}
+
+export type AppliedState = {
+  id: string
+  project_id: string
+  version: number
+  state: NarrativeState
+  source_candidate_id: string
+  source_chapter_id: string
+  source_chapter_revision: number
+  source_commit_id: string | null
+  created_at: string
+  updated_at: string
+  stale: boolean
+  /** Same canonical dependency fingerprint as the applied candidate. */
+  canon_fingerprint: Array<[string, number]> | null
+}
+
+export type StateAcceptResult = {
+  applied_state: AppliedState
+  candidate: StateCandidate
 }
 
 export type ProjectCreate = Pick<Project, 'title' | 'premise' | 'genre'>

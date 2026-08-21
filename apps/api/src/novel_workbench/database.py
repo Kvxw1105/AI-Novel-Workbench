@@ -89,6 +89,33 @@ CREATE TABLE IF NOT EXISTS blueprints (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS state_candidates (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    chapter_id TEXT NOT NULL REFERENCES chapters(id) ON DELETE CASCADE,
+    chapter_revision INTEGER NOT NULL,
+    source_commit_id TEXT,
+    state_json TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('pending', 'accepted', 'rejected')),
+    created_at TEXT NOT NULL,
+    accepted_at TEXT,
+    canon_fingerprint_json TEXT
+);
+
+CREATE TABLE IF NOT EXISTS applied_states (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL UNIQUE REFERENCES projects(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL DEFAULT 0,
+    state_json TEXT NOT NULL,
+    source_candidate_id TEXT NOT NULL,
+    source_chapter_id TEXT NOT NULL REFERENCES chapters(id) ON DELETE CASCADE,
+    source_chapter_revision INTEGER NOT NULL,
+    source_commit_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    canon_fingerprint_json TEXT
+);
 """
 
 
@@ -127,3 +154,23 @@ class Database:
     def _initialize(self) -> None:
         with self.connect() as connection:
             connection.executescript(SCHEMA)
+            self._add_canon_fingerprint_columns(connection)
+
+    @staticmethod
+    def _add_canon_fingerprint_columns(connection: sqlite3.Connection) -> None:
+        """Additive migration for the canonical fingerprint columns.
+
+        ``CREATE TABLE IF NOT EXISTS`` never alters tables that already exist,
+        so a database created before the narrative-state fingerprint existed
+        must gain the column here. Rows that predate the column keep a NULL
+        fingerprint, which upper layers treat conservatively (never fresh).
+        """
+        for table in ("state_candidates", "applied_states"):
+            columns = {
+                row[1]
+                for row in connection.execute(f"PRAGMA table_info({table})")
+            }
+            if "canon_fingerprint_json" not in columns:
+                connection.execute(
+                    f"ALTER TABLE {table} ADD COLUMN canon_fingerprint_json TEXT"
+                )

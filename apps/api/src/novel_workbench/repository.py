@@ -10,6 +10,7 @@ from uuid import uuid4
 from .database import Database
 from .models import (
     AcceptResult,
+    AppliedState,
     Blueprint,
     BlueprintAcceptResult,
     BlueprintCandidate,
@@ -20,6 +21,8 @@ from .models import (
     Commit,
     NarrativeStateSnapshot,
     Project,
+    StateAcceptResult,
+    StateCandidate,
 )
 
 
@@ -134,6 +137,58 @@ def _blueprint_from_row(row: sqlite3.Row) -> Blueprint:
     )
 
 
+def _fingerprint_from_json(raw: str | None) -> tuple[tuple[str, int], ...] | None:
+    """Parse a stored canon fingerprint; ``None`` marks a legacy row that
+    predates fingerprinting and must never be treated as fresh."""
+    if raw is None:
+        return None
+    return tuple((item[0], int(item[1])) for item in json.loads(raw))
+
+
+def _state_candidate_from_row(row: sqlite3.Row) -> StateCandidate:
+    return StateCandidate(
+        id=row["id"],
+        project_id=row["project_id"],
+        chapter_id=row["chapter_id"],
+        chapter_revision=row["chapter_revision"],
+        source_commit_id=row["source_commit_id"],
+        state=json.loads(row["state_json"]),
+        status=row["status"],
+        created_at=row["created_at"],
+        accepted_at=row["accepted_at"],
+        canon_fingerprint=_fingerprint_from_json(row["canon_fingerprint_json"]),
+    )
+
+
+def _applied_state_from_row(row: sqlite3.Row) -> AppliedState:
+    return AppliedState(
+        id=row["id"],
+        project_id=row["project_id"],
+        version=row["version"],
+        state=json.loads(row["state_json"]),
+        source_candidate_id=row["source_candidate_id"],
+        source_chapter_id=row["source_chapter_id"],
+        source_chapter_revision=row["source_chapter_revision"],
+        source_commit_id=row["source_commit_id"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        canon_fingerprint=_fingerprint_from_json(row["canon_fingerprint_json"]),
+    )
+
+
+def _chapter_revisions(
+    connection: sqlite3.Connection, project_id: str
+) -> dict[str, int]:
+    """Map of chapter id → current revision for a project's whole Canon."""
+    return {
+        row["id"]: row["revision"]
+        for row in connection.execute(
+            "SELECT id, revision FROM chapters WHERE project_id = ?",
+            (project_id,),
+        )
+    }
+
+
 class NovelRepository:
     def __init__(self, database_path: str | Path) -> None:
         self.database = Database(database_path)
@@ -246,6 +301,32 @@ class NovelRepository:
             raise RepositoryNotFoundError(f"chapter {chapter_id} was not found")
         return _chapter_from_row(row)
 
+    def get_previous_chapter(self, chapter_id: str) -> Chapter | None:
+        """Return the chapter preceding ``chapter_id`` in the same project.
+
+        The predecessor is the chapter with the largest ``number`` strictly
+        below the given chapter's number. Raises
+        :class:`RepositoryNotFoundError` when the chapter itself does not
+        exist; returns ``None`` when the chapter is the first one.
+        """
+        with self.database.connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM chapters WHERE id = ?", (chapter_id,)
+            ).fetchone()
+            if row is None:
+                raise RepositoryNotFoundError(f"chapter {chapter_id} was not found")
+            current = _chapter_from_row(row)
+            previous = connection.execute(
+                """
+                SELECT * FROM chapters
+                WHERE project_id = ? AND number < ?
+                ORDER BY number DESC
+                LIMIT 1
+                """,
+                (current.project_id, current.number),
+            ).fetchone()
+        return _chapter_from_row(previous) if previous is not None else None
+
     def update_chapter(
         self,
         chapter_id: str,
@@ -314,6 +395,19 @@ class NovelRepository:
                 (chapter_id,),
             ).fetchall()
         return tuple(_commit_from_row(row) for row in rows)
+
+    def get_latest_commit(self, chapter_id: str) -> Commit | None:
+        with self.database.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM commits
+                WHERE chapter_id = ?
+                ORDER BY chapter_revision DESC
+                LIMIT 1
+                """,
+                (chapter_id,),
+            ).fetchone()
+        return _commit_from_row(row) if row is not None else None
 
     def get_latest_state(self, project_id: str) -> NarrativeStateSnapshot | None:
         with self.database.connect() as connection:
@@ -645,3 +739,249 @@ class NovelRepository:
                 "SELECT * FROM blueprints WHERE project_id = ?", (project_id,)
             ).fetchone()
         return _blueprint_from_row(row) if row is not None else None
+
+    # ------------------------------------------------------------------
+    # State candidates / applied narrative state
+    # ------------------------------------------------------------------
+
+    def create_state_candidate(
+        self,
+        *,
+        project_id: str,
+        chapter_id: str,
+        chapter_revision: int,
+        source_commit_id: str | None,
+        state: dict[str, Any],
+    ) -> StateCandidate:
+        """Persist a pending narrative-state draft for a chapter.
+
+        The project must exist, checked inside the same transaction as the
+        insert. ``source_commit_id`` is kept as an audit reference without a
+        foreign key, mirroring ``blueprints.candidate_id``.
+
+        The candidate also captures its canonical dependency fingerprint: the
+        id/revision of every chapter up to (and including) the source chapter.
+        Because extraction inherits facts from earlier chapters, editing any
+        of those chapters later must mark this candidate stale.
+        """
+        candidate_id = str(uuid4())
+        now = _now()
+        with self.database.transaction() as connection:
+            project_row = connection.execute(
+                "SELECT id FROM projects WHERE id = ?", (project_id,)
+            ).fetchone()
+            if project_row is None:
+                raise RepositoryNotFoundError(f"project {project_id} was not found")
+            chapter_row = connection.execute(
+                "SELECT number FROM chapters WHERE id = ?", (chapter_id,)
+            ).fetchone()
+            if chapter_row is None:
+                raise RepositoryNotFoundError(f"chapter {chapter_id} was not found")
+            fingerprint = [
+                [row["id"], row["revision"]]
+                for row in connection.execute(
+                    """
+                    SELECT id, revision FROM chapters
+                    WHERE project_id = ? AND number <= ?
+                    ORDER BY number
+                    """,
+                    (project_id, chapter_row["number"]),
+                )
+            ]
+            connection.execute(
+                """
+                INSERT INTO state_candidates
+                    (id, project_id, chapter_id, chapter_revision, source_commit_id,
+                     state_json, status, created_at, canon_fingerprint_json)
+                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                """,
+                (
+                    candidate_id,
+                    project_id,
+                    chapter_id,
+                    chapter_revision,
+                    source_commit_id,
+                    json.dumps(state, ensure_ascii=False),
+                    now,
+                    json.dumps(fingerprint),
+                ),
+            )
+        return self.get_state_candidate(candidate_id)
+
+    def list_state_candidates(
+        self, project_id: str
+    ) -> tuple[StateCandidate, ...]:
+        with self.database.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM state_candidates
+                WHERE project_id = ?
+                ORDER BY created_at DESC, rowid DESC
+                """,
+                (project_id,),
+            ).fetchall()
+        return tuple(_state_candidate_from_row(row) for row in rows)
+
+    def get_state_candidate(self, candidate_id: str) -> StateCandidate:
+        with self.database.connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM state_candidates WHERE id = ?", (candidate_id,)
+            ).fetchone()
+        if row is None:
+            raise RepositoryNotFoundError(
+                f"state candidate {candidate_id} was not found"
+            )
+        return _state_candidate_from_row(row)
+
+    def reject_state_candidate(self, candidate_id: str) -> StateCandidate:
+        """Mark a pending state candidate as rejected.
+
+        Runs in an IMMEDIATE write transaction and flips the status through a
+        conditional ``WHERE status = 'pending'`` update, so a concurrent
+        accept/reject serializes: only one caller wins the pending state and
+        the loser raises :class:`StateCandidateStateError` (409 upstream).
+        """
+        from .state_service import StateCandidateStateError
+
+        with self.database.transaction(immediate=True) as connection:
+            row = connection.execute(
+                "SELECT * FROM state_candidates WHERE id = ?", (candidate_id,)
+            ).fetchone()
+            if row is None:
+                raise RepositoryNotFoundError(
+                    f"state candidate {candidate_id} was not found"
+                )
+            candidate = _state_candidate_from_row(row)
+            if candidate.status != "pending":
+                raise StateCandidateStateError(candidate.id, candidate.status)
+            updated = connection.execute(
+                """
+                UPDATE state_candidates SET status = 'rejected'
+                WHERE id = ? AND status = 'pending'
+                """,
+                (candidate.id,),
+            )
+            if updated.rowcount == 0:  # pragma: no cover - defensive
+                current = connection.execute(
+                    "SELECT status FROM state_candidates WHERE id = ?",
+                    (candidate.id,),
+                ).fetchone()
+                if current is None:
+                    raise RepositoryNotFoundError(
+                        f"state candidate {candidate_id} was not found"
+                    )
+                raise StateCandidateStateError(candidate.id, current["status"])
+        return self.get_state_candidate(candidate_id)
+
+    def accept_state_candidate(self, candidate_id: str) -> StateAcceptResult:
+        """Apply a pending state candidate as the project's applied state.
+
+        Runs as a single IMMEDIATE write transaction so concurrent accept and
+        reject calls serialize instead of racing. Arbitration happens through
+        a conditional ``WHERE status = 'pending'`` update: exactly one caller
+        wins the pending→accepted flip and may upsert the ``applied_states``
+        row. The first application stores ``version = 1``; later applications
+        bump ``version`` and replace the payload while keeping the original
+        ``created_at``.
+
+        Before applying, the candidate's canonical dependency fingerprint is
+        re-checked against the project's current Canon inside the same write
+        transaction. If any earlier chapter has moved since the candidate was
+        generated, the accept is rejected with :class:`StaleStateCandidateError`
+        (409 upstream) and the transaction rolls back, so the candidate stays
+        pending. Candidates without a fingerprint (legacy rows) are never
+        accepted silently as fresh.
+        """
+        from .state_service import StateCandidateStateError, StaleStateCandidateError
+
+        applied_id = str(uuid4())
+        now = _now()
+        with self.database.transaction(immediate=True) as connection:
+            row = connection.execute(
+                "SELECT * FROM state_candidates WHERE id = ?", (candidate_id,)
+            ).fetchone()
+            if row is None:
+                raise RepositoryNotFoundError(
+                    f"state candidate {candidate_id} was not found"
+                )
+            candidate = _state_candidate_from_row(row)
+            if candidate.status != "pending":
+                raise StateCandidateStateError(candidate.id, candidate.status)
+            if candidate.canon_fingerprint is None:
+                # No dependency fingerprint (legacy row): nothing proves this
+                # candidate still matches Canon, so refuse conservatively.
+                raise StaleStateCandidateError(candidate.id)
+            current = _chapter_revisions(connection, candidate.project_id)
+            if any(
+                current.get(chapter_id) != revision
+                for chapter_id, revision in candidate.canon_fingerprint
+            ):
+                raise StaleStateCandidateError(candidate.id)
+            updated = connection.execute(
+                """
+                UPDATE state_candidates SET status = 'accepted', accepted_at = ?
+                WHERE id = ? AND status = 'pending'
+                """,
+                (now, candidate.id),
+            )
+            if updated.rowcount == 0:  # pragma: no cover - defensive
+                current_row = connection.execute(
+                    "SELECT status FROM state_candidates WHERE id = ?",
+                    (candidate.id,),
+                ).fetchone()
+                if current_row is None:
+                    raise RepositoryNotFoundError(
+                        f"state candidate {candidate_id} was not found"
+                    )
+                raise StateCandidateStateError(candidate.id, current_row["status"])
+            connection.execute(
+                """
+                INSERT INTO applied_states
+                    (id, project_id, version, state_json, source_candidate_id,
+                     source_chapter_id, source_chapter_revision, source_commit_id,
+                     created_at, updated_at, canon_fingerprint_json)
+                VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(project_id) DO UPDATE SET
+                    version = version + 1,
+                    state_json = excluded.state_json,
+                    source_candidate_id = excluded.source_candidate_id,
+                    source_chapter_id = excluded.source_chapter_id,
+                    source_chapter_revision = excluded.source_chapter_revision,
+                    source_commit_id = excluded.source_commit_id,
+                    updated_at = excluded.updated_at,
+                    canon_fingerprint_json = excluded.canon_fingerprint_json
+                """,
+                (
+                    applied_id,
+                    candidate.project_id,
+                    json.dumps(candidate.state, ensure_ascii=False),
+                    candidate.id,
+                    candidate.chapter_id,
+                    candidate.chapter_revision,
+                    candidate.source_commit_id,
+                    now,
+                    now,
+                    json.dumps(
+                        [list(item) for item in candidate.canon_fingerprint]
+                    ),
+                ),
+            )
+            connection.execute(
+                "UPDATE projects SET updated_at = ? WHERE id = ?",
+                (now, candidate.project_id),
+            )
+        applied = self.get_applied_state(candidate.project_id)
+        if applied is None:
+            raise RuntimeError("applied state could not be loaded")
+        return StateAcceptResult(
+            applied_state=applied,
+            candidate=self.get_state_candidate(candidate.id),
+        )
+
+    def get_applied_state(self, project_id: str) -> AppliedState | None:
+        with self.database.connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM applied_states WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()
+        return _applied_state_from_row(row) if row is not None else None

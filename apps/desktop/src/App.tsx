@@ -1,20 +1,23 @@
 import { useCallback, useEffect, useReducer, useState } from 'react'
 import {
-  AlertCircle, ArrowLeft, BookOpen, Bot, ChevronDown, CircleCheck, FileText,
-  Focus, GitCommitHorizontal, Library, LoaderCircle, Menu, Network, PenLine,
-  Play, Plus, RefreshCw, Search, Sparkles, Users, Volume2, VolumeX,
+  AlertCircle, ArrowLeft, BookOpen, Bot, ChevronDown, CircleCheck, CircleGauge,
+  FileText, Focus, GitCommitHorizontal, Library, LoaderCircle, Menu, Network,
+  PenLine, Play, Plus, RefreshCw, Search, Sparkles, Users, Volume2, VolumeX,
   WandSparkles, X,
 } from 'lucide-react'
 
 import { ApiError, apiClient } from './api/client'
-import type { Blueprint, Candidate, Chapter, Project, ProjectCreate } from './api/types'
+import type {
+  AppliedState, Blueprint, Candidate, Chapter, Project, ProjectCreate, StateCandidate,
+} from './api/types'
 import {
   createNextChapterFlow,
-  flushDirtyDraft,
   initialWorkspaceState,
+  switchChapterFlow,
   workspaceReducer,
 } from './workspaceState'
 import BlueprintDialog from './BlueprintDialog'
+import StateDialog from './StateDialog'
 import { messageFromError } from './errors'
 import './App.css'
 
@@ -42,11 +45,15 @@ function App() {
   const [commitMode, setCommitMode] = useState<CommitMode>('rules')
   const [newBookOpen, setNewBookOpen] = useState(false)
   const [blueprintOpen, setBlueprintOpen] = useState(false)
+  const [stateOpen, setStateOpen] = useState(false)
   const [creating, setCreating] = useState(false)
   const [state, dispatch] = useReducer(workspaceReducer, initialWorkspaceState)
   const chapter = state.activeProject?.chapters.find(
     item => item.id === state.activeChapterId,
   ) ?? state.activeProject?.chapters[0] ?? null
+  const pendingStateCandidate = state.stateCandidates.find(
+    candidate => candidate.chapter_id === chapter?.id && candidate.status === 'pending',
+  ) ?? null
 
   const loadProjects = useCallback(async () => {
     dispatch({ type: 'loadStarted' })
@@ -81,7 +88,7 @@ function App() {
     dispatch({ type: 'loadStarted' })
     try {
       const project = await apiClient.getProject(projectId)
-      const [stateSnapshot, blueprint] = await Promise.all([
+      const [stateSnapshot, blueprint, appliedState, stateCandidates] = await Promise.all([
         apiClient.getProjectState(projectId).catch(error => {
           if (!(error instanceof ApiError) || error.status !== 404) throw error
           return null
@@ -89,10 +96,17 @@ function App() {
         // A missing (404) or otherwise failed blueprint read is not fatal:
         // it just means the project has not applied a blueprint yet.
         apiClient.getBlueprint(projectId).catch(() => null),
+        // The applied narrative state and its candidates are project-level; a
+        // project without either is a normal, non-fatal state.
+        apiClient.getAppliedState(projectId).catch(() => null),
+        apiClient.listStateCandidates(projectId).catch(() => []),
       ])
       dispatch({ type: 'projectSelected', project, stateSnapshot })
       dispatch({ type: 'blueprintLoaded', projectId, blueprint })
+      dispatch({ type: 'appliedStateLoaded', projectId, appliedState })
+      dispatch({ type: 'stateCandidatesLoaded', projectId, candidates: stateCandidates })
       setBlueprintOpen(false)
+      setStateOpen(false)
       setView('workspace')
     } catch (error) {
       dispatch({ type: 'failed', message: messageFromError(error) })
@@ -172,10 +186,10 @@ function App() {
   }
 
   const switchChapter = useCallback(async (chapterId: string) => {
-    // Flush any unsaved edits to the current chapter before leaving it, so
-    // chapter A's in-flight work never gets painted onto chapter B.
-    await flushDirtyDraft(state.dirty, saveDraft)
-    dispatch({ type: 'chapterSelected', chapterId })
+    // Flush any unsaved edits to the current chapter before leaving it. The
+    // flow aborts on a failed save, so chapter A's in-flight draft is never
+    // lost and never gets painted onto chapter B.
+    await switchChapterFlow(chapterId, state.dirty, saveDraft, dispatch)
   }, [state.dirty, saveDraft])
 
   const createNextChapter = useCallback(async () => {
@@ -236,16 +250,19 @@ function App() {
         generating={state.generating}
         accepting={state.accepting}
         pendingCandidate={state.pendingCandidate}
+        pendingStateCandidate={pendingStateCandidate}
+        appliedState={state.appliedState}
         lastState={state.lastStateSnapshot}
         error={state.error}
         onGenerate={generateCandidate}
         onAccept={acceptCandidate}
         onDiscard={() => dispatch({ type: 'candidateCleared' })}
         onOpenBlueprint={() => setBlueprintOpen(true)}
+        onOpenState={() => setStateOpen(true)}
         appliedBlueprint={state.appliedBlueprint}
         onSwitchChapter={(chapterId) => void switchChapter(chapterId)}
         onCreateChapter={() => void createNextChapter()}
-        onBack={() => { setView('library'); setBlueprintOpen(false) }}
+        onBack={() => { setView('library'); setBlueprintOpen(false); setStateOpen(false) }}
       />
     ) : null}
     {newBookOpen && (
@@ -262,6 +279,17 @@ function App() {
         pendingBlueprint={state.pendingBlueprint}
         dispatch={dispatch}
         onClose={() => setBlueprintOpen(false)}
+      />
+    )}
+    {view === 'workspace' && stateOpen && state.activeProject && (
+      <StateDialog
+        projectId={state.activeProject.id}
+        project={state.activeProject}
+        activeChapterId={state.activeChapterId}
+        candidates={state.stateCandidates}
+        appliedState={state.appliedState}
+        dispatch={dispatch}
+        onClose={() => setStateOpen(false)}
       />
     )}
   </main>
@@ -355,6 +383,8 @@ type WorkspaceProps = {
   generating: boolean
   accepting: boolean
   pendingCandidate: Candidate | null
+  pendingStateCandidate: StateCandidate | null
+  appliedState: AppliedState | null
   appliedBlueprint: Blueprint | null
   lastState: { chapter_revision: number; state: { word_count: number; introduced_facts: string[] } } | null
   error: string | null
@@ -362,6 +392,7 @@ type WorkspaceProps = {
   onAccept: () => void
   onDiscard: () => void
   onOpenBlueprint: () => void
+  onOpenState: () => void
   onSwitchChapter: (chapterId: string) => void
   onCreateChapter: () => void
   onBack: () => void
@@ -374,13 +405,13 @@ function Workspace(props: WorkspaceProps) {
   return <section className="workspace">
     <header className="workspace-header"><div className="workspace-title"><button className="icon-button" onClick={props.onBack} aria-label="返回作品库"><ArrowLeft size={17} /></button><Brand /><span className="divider" /><div><b>{props.project.title}</b><small>第 {props.chapter.number} 章 · {props.chapter.title}</small></div></div><div className="workspace-tools"><span className={`save-state ${props.dirty ? 'dirty' : ''}`}><i />{saveLabel}</span><ThemeMenu theme={props.theme} setTheme={props.setTheme} /><button className={`ghost-button ${props.sound ? 'active' : ''}`} onClick={() => props.setSound(!props.sound)}>{props.sound ? <Volume2 size={15} /> : <VolumeX size={15} />}玉牌轻碰</button><button className={`focus-button ${props.immersive ? 'active' : ''}`} onClick={() => props.setImmersive(!props.immersive)}><Focus size={16} />{props.immersive ? '退出沉浸' : '沉浸模式'}</button></div></header>
     <div className={`workspace-body ${props.leftOpen ? '' : 'left-closed'} ${props.rightOpen ? '' : 'right-closed'}`}>
-      <aside className="left-sidebar"><div className="sidebar-top"><button className="icon-button" onClick={() => props.setLeftOpen(false)}><Menu size={17} /></button><button className="add-chapter" onClick={props.onCreateChapter}><Plus size={15} />新章节</button></div><nav><p>创作</p><button className="active"><PenLine size={16} />正文写作<span>{props.chapter.number}</span></button><button onClick={props.onOpenBlueprint}><BookOpen size={16} />卷章大纲</button><p>故事</p><button><Users size={16} />人物档案</button><button><Network size={16} />关系场</button><button><Library size={16} />世界设定</button><p>智能</p><button><WandSparkles size={16} />AI 导演<i /></button><button><FileText size={16} />Prompt 资产</button></nav><div className="chapter-list"><div><span>章节</span><ChevronDown size={14} /></div>{props.project.chapters.map(item => <button className={item.id === props.chapter.id ? 'active' : ''} key={item.id} onClick={() => props.onSwitchChapter(item.id)}><span>{item.number} {item.title}</span>{item.id === props.chapter.id && <CircleCheck size={13} />}</button>)}</div></aside>
+      <aside className="left-sidebar"><div className="sidebar-top"><button className="icon-button" onClick={() => props.setLeftOpen(false)}><Menu size={17} /></button><button className="add-chapter" onClick={props.onCreateChapter}><Plus size={15} />新章节</button></div><nav><p>创作</p><button className="active"><PenLine size={16} />正文写作<span>{props.chapter.number}</span></button><button onClick={props.onOpenBlueprint}><BookOpen size={16} />卷章大纲</button><p>故事</p><button><Users size={16} />人物档案</button><button><Network size={16} />关系场</button><button onClick={props.onOpenState}><CircleGauge size={16} />叙事状态{(props.pendingStateCandidate || props.appliedState?.stale) && <i className="nav-warn-dot" />}</button><button><Library size={16} />世界设定</button><p>智能</p><button><WandSparkles size={16} />AI 导演<i /></button><button><FileText size={16} />Prompt 资产</button></nav><div className="chapter-list"><div><span>章节</span><ChevronDown size={14} /></div>{props.project.chapters.map(item => <button className={item.id === props.chapter.id ? 'active' : ''} key={item.id} onClick={() => props.onSwitchChapter(item.id)}><span>{item.number} {item.title}</span>{item.id === props.chapter.id && <CircleCheck size={13} />}</button>)}</div></aside>
       {!props.leftOpen && <button className="rail-toggle left" onClick={() => props.setLeftOpen(true)} aria-label="展开左栏"><Menu size={16} /></button>}
       <article className="manuscript-area"><div className="paper"><div className="chapter-kicker">{props.project.genre || '未定类型'} · CANON</div><input className="chapter-title" value={`第${props.chapter.number}章　${props.chapter.title}`} readOnly aria-label="章节标题" /><div className="chapter-rule"><span /><i>{props.chapter.number}</i><span /></div><textarea value={props.draftText} onChange={event => props.onDraftChange(event.target.value)} spellCheck={false} aria-label="正文编辑器" placeholder="从这里写下第一句话……" /><div className="paper-footer"><span>{props.draftText.replace(/\s/g, '').length} 字</span><span>SQLite revision {props.chapter.revision}</span></div></div>{props.generating && <div className="stream-indicator"><span className="stream-orb" /><div><b>AI 正在生成候选</b><small>Canon 保持不变 · 正在读取当前章节上下文</small></div></div>}</article>
       {!props.rightOpen && <button className="rail-toggle right" onClick={() => props.setRightOpen(true)} aria-label="展开右栏"><Bot size={16} /></button>}
       <aside className="right-sidebar"><div className="inspector-title"><div><span className="agent-mark"><Bot size={16} /></span><span><b>AI 创作副驾</b><small>{props.generating ? '正在生成候选…' : props.pendingCandidate ? '候选等待审阅' : '本地模型已就绪'}</small></span></div><button className="icon-button" onClick={() => props.setRightOpen(false)}><X size={16} /></button></div>
         {props.error && <div className="inspector-error"><AlertCircle size={14} />{props.error}</div>}
-        <div className="context-card"><div><span>CONTEXT PACK</span><small>revision {props.chapter.revision}</small></div><div className="context-tags"><i>{props.project.genre || '类型待定'}</i><i>第 {props.chapter.number} 章</i><i>{props.draftText.replace(/\s/g, '').length} 字 Canon</i><i>本地 SQLite</i>{props.appliedBlueprint && <i className="blueprint-badge">蓝图 v{props.appliedBlueprint.revision}</i>}</div></div>
+        <div className="context-card"><div><span>CONTEXT PACK</span><small>revision {props.chapter.revision}</small></div><div className="context-tags"><i>{props.project.genre || '类型待定'}</i><i>第 {props.chapter.number} 章</i><i>{props.draftText.replace(/\s/g, '').length} 字 Canon</i><i>本地 SQLite</i>{props.appliedBlueprint && <i className="blueprint-badge">蓝图 v{props.appliedBlueprint.revision}</i>}{props.appliedState && (props.appliedState.stale ? <i className="state-badge-stale">状态已过期</i> : <i className="blueprint-badge">状态 v{props.appliedState.version}</i>)}</div></div>
         {props.pendingCandidate ? <div className="candidate-review"><div className="candidate-heading"><span>CANDIDATE</span><small>基于 r{props.pendingCandidate.source_revision}</small></div><p>{candidateAddition.trim() || props.pendingCandidate.content}</p><div className="candidate-note">这段内容尚未进入正文。采纳会生成 Commit、回滚文本和 Narrative State。</div><div className="candidate-actions"><button className="secondary-button" onClick={props.onDiscard}>放弃候选</button><button className="primary-button" disabled={props.accepting || props.dirty} onClick={props.onAccept}>{props.accepting ? <LoaderCircle className="spin" size={15} /> : <GitCommitHorizontal size={15} />}{props.dirty ? '等待正文保存' : '采纳为正文'}</button></div></div> : <><div className="agent-section"><p>下一步建议</p><div className="suggestion"><span>01</span><div><b>推进未知威胁</b><small>让声音来源靠近，但暂不揭示实体。</small></div></div><div className="suggestion"><span>02</span><div><b>保持当前视角</b><small>候选继承现有正文与章节 revision。</small></div></div></div><div className="agent-section"><p>导演授权</p><div className="segmented">{([['manual','逐次审批'],['rules','规则审批'],['auto','全自动']] as const).map(([id, label]) => <button key={id} className={props.commitMode === id ? 'active' : ''} onClick={() => props.setCommitMode(id)}>{label}</button>)}</div><small className="mode-help">当前纵切强制保留“候选 → 采纳”边界；自动审批将在规则引擎接入后生效。</small></div></>}
         <div className="agent-run"><button className="primary-button" disabled={props.generating || Boolean(props.pendingCandidate)} onClick={props.onGenerate}>{props.generating ? <><LoaderCircle className="spin" size={16} />生成中</> : <><Play size={16} />生成续写候选</>}</button><div className="model-badge"><i />deterministic-local · 可替换适配器</div></div>
       </aside>

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 from typing import Any, Protocol
 
 from pydantic import ValidationError
@@ -202,10 +203,12 @@ class CreationService:
         model_adapter: ModelAdapter,
         *,
         state_extractor: StateExtractor | None = None,
+        state_service: StateService | None = None,
     ) -> None:
         self.repository = repository
         self.model_adapter = model_adapter
         self.state_extractor = state_extractor or BasicNarrativeStateExtractor()
+        self.state_service = state_service
 
     @staticmethod
     def _blueprint_context(blueprint: Blueprint, chapter_number: int) -> str:
@@ -233,10 +236,15 @@ class CreationService:
     def generate_candidate(self, chapter_id: str, instruction: str) -> Candidate:
         chapter = self.repository.get_chapter(chapter_id)
         blueprint = self.repository.get_applied_blueprint(chapter.project_id)
+        segments: list[str] = []
         if blueprint is not None:
-            instruction = (
-                f"{self._blueprint_context(blueprint, chapter.number)}\n{instruction}"
-            )
+            segments.append(self._blueprint_context(blueprint, chapter.number))
+        if self.state_service is not None:
+            continuity = self.state_service.build_continuity_context(chapter=chapter)
+            if continuity:
+                segments.append(continuity)
+        if segments:
+            instruction = f"{'\n'.join(segments)}\n{instruction}"
         continuation = self.model_adapter.generate(
             chapter=chapter, instruction=instruction
         )
@@ -255,7 +263,7 @@ class CreationService:
             raise StaleCandidateError(candidate.source_revision, chapter.revision)
         state = self.state_extractor.extract(chapter=chapter, candidate=candidate)
         try:
-            return self.repository.accept_candidate(
+            result = self.repository.accept_candidate(
                 candidate.id,
                 expected_chapter_revision=candidate.source_revision,
                 state=state,
@@ -264,6 +272,12 @@ class CreationService:
             raise StaleCandidateError(
                 error.expected_revision, error.actual_revision
             ) from error
+        if self.state_service is not None:
+            state_candidate = self.state_service.generate_candidate_after_accept(
+                chapter=result.chapter, commit_id=result.commit.id
+            )
+            result = replace(result, state_candidate=state_candidate)
+        return result
 
 
 class BlueprintService:

@@ -2,17 +2,23 @@ import { describe, expect, it } from 'vitest'
 
 import type {
   AcceptResult,
+  AppliedState,
   Blueprint,
   BlueprintAcceptResult,
   BlueprintCandidate,
   Candidate,
   Chapter,
+  NarrativeState,
   Project,
+  StateCandidate,
 } from './api/types'
 import type { WorkspaceAction, WorkspaceState } from './workspaceState'
 import {
   createNextChapterFlow,
+  diffNarrativeState,
   initialWorkspaceState,
+  isAppliedStateStale,
+  switchChapterFlow,
   workspaceReducer,
 } from './workspaceState'
 
@@ -144,6 +150,7 @@ describe('workspace state', () => {
         chapter_revision: 3, created_at: '2026-08-10T00:02:00Z',
         state: { chapter_revision: 3, word_count: 18, active_characters: ['沈砚'], introduced_facts: ['广播再次响起'] },
       },
+      state_candidate: null,
     }
 
     const accepted = workspaceReducer(generated, { type: 'candidateAccepted', result })
@@ -353,6 +360,7 @@ describe('workspace state', () => {
           chapter_revision: 3, created_at: '2026-08-10T00:05:00Z',
           state: { chapter_revision: 3, word_count: 18, active_characters: ['沈砚'], introduced_facts: ['广播再次响起'] },
         },
+        state_candidate: null,
       }
 
       const result = workspaceReducer(typedInB, { type: 'candidateAccepted', result: lateAccept })
@@ -649,6 +657,503 @@ describe('workspace state', () => {
       expect(withBlueprint.pendingCandidate?.id).toBe('candidate-1')
       expect(withBlueprint.pendingBlueprint?.id).toBe('blueprint-candidate-1')
       expect(withBlueprint.activeProject?.chapters[0].canon_text).toBe('作者正文')
+    })
+  })
+
+  describe('narrative state continuity', () => {
+    const narrativeState: NarrativeState = {
+      characters: [{ name: '沈砚', knowledge: '负责接收记忆的调查员。' }],
+      world_facts: ['记忆无法伪造'],
+      plot_threads: ['调查船的失踪'],
+      foreshadows: ['预感风暴将至'],
+    }
+
+    const stateCandidate: StateCandidate = {
+      id: 'state-candidate-1',
+      project_id: 'project-1',
+      chapter_id: 'chapter-1',
+      chapter_revision: 3,
+      source_commit_id: 'commit-1',
+      state: narrativeState,
+      status: 'pending',
+      created_at: '2026-08-10T00:01:00Z',
+      accepted_at: null,
+      canon_fingerprint: [['chapter-1', 3]],
+    }
+
+    const appliedState: AppliedState = {
+      id: 'applied-state-1',
+      project_id: 'project-1',
+      version: 1,
+      state: narrativeState,
+      source_candidate_id: 'state-candidate-1',
+      source_chapter_id: 'chapter-1',
+      source_chapter_revision: 3,
+      source_commit_id: 'commit-1',
+      created_at: '2026-08-10T00:02:00Z',
+      updated_at: '2026-08-10T00:02:00Z',
+      stale: false,
+      canon_fingerprint: [['chapter-1', 3]],
+    }
+
+    function openProject(): WorkspaceState {
+      return workspaceReducer(initialWorkspaceState, {
+        type: 'projectSelected',
+        project,
+      })
+    }
+
+    it('loads the applied state and candidates of the active project', () => {
+      const loaded = workspaceReducer(openProject(), {
+        type: 'stateCandidatesLoaded',
+        projectId: 'project-1',
+        candidates: [stateCandidate],
+      })
+      expect(loaded.stateCandidates).toEqual([stateCandidate])
+
+      const withApplied = workspaceReducer(loaded, {
+        type: 'appliedStateLoaded',
+        projectId: 'project-1',
+        appliedState,
+      })
+      expect(withApplied.appliedState).toEqual(appliedState)
+    })
+
+    it('ignores late state loads for a project the user has left', () => {
+      const projectB: Project = { ...project, id: 'project-2' }
+      const onProjectB = workspaceReducer(initialWorkspaceState, {
+        type: 'projectSelected',
+        project: projectB,
+      })
+
+      const afterCandidates = workspaceReducer(onProjectB, {
+        type: 'stateCandidatesLoaded',
+        projectId: 'project-1',
+        candidates: [stateCandidate],
+      })
+      expect(afterCandidates.stateCandidates).toEqual([])
+
+      const afterApplied = workspaceReducer(afterCandidates, {
+        type: 'appliedStateLoaded',
+        projectId: 'project-1',
+        appliedState,
+      })
+      expect(afterApplied.appliedState).toBeNull()
+    })
+
+    it('applies a state candidate, replaces the candidate and resets the busy flag', () => {
+      const withCandidate = workspaceReducer(openProject(), {
+        type: 'stateCandidatesLoaded',
+        projectId: 'project-1',
+        candidates: [stateCandidate],
+      })
+      const busy = workspaceReducer(withCandidate, { type: 'stateApplyStarted' })
+      expect(busy.stateBusy).toBe(true)
+
+      const acceptedCandidate: StateCandidate = {
+        ...stateCandidate,
+        status: 'accepted',
+        accepted_at: '2026-08-10T00:05:00Z',
+      }
+      const applied = workspaceReducer(busy, {
+        type: 'stateApplied',
+        projectId: 'project-1',
+        result: {
+          applied_state: { ...appliedState, version: 2 },
+          candidate: acceptedCandidate,
+        },
+      })
+
+      expect(applied.appliedState?.version).toBe(2)
+      expect(applied.appliedState?.stale).toBe(false)
+      expect(applied.stateCandidates.map(candidate => candidate.status)).toEqual(['accepted'])
+      expect(applied.stateBusy).toBe(false)
+    })
+
+    it('only resets the busy flag when a state apply answers for another project', () => {
+      const busy = workspaceReducer(openProject(), { type: 'stateApplyStarted' })
+      expect(busy.stateBusy).toBe(true)
+
+      const late = workspaceReducer(busy, {
+        type: 'stateApplied',
+        projectId: 'project-2',
+        result: { applied_state: appliedState, candidate: stateCandidate },
+      })
+
+      expect(late.stateBusy).toBe(false)
+      expect(late.appliedState).toBeNull()
+      expect(late.stateCandidates).toEqual([])
+    })
+
+    it('marks a rejected state candidate without touching the applied state', () => {
+      const withCandidate = workspaceReducer(openProject(), {
+        type: 'stateCandidatesLoaded',
+        projectId: 'project-1',
+        candidates: [stateCandidate],
+      })
+
+      const rejected = workspaceReducer(withCandidate, {
+        type: 'stateRejected',
+        projectId: 'project-1',
+        candidateId: 'state-candidate-1',
+      })
+
+      expect(rejected.stateCandidates.map(candidate => candidate.status)).toEqual(['rejected'])
+      expect(rejected.appliedState).toBeNull()
+    })
+
+    it('prepends a regenerated candidate and replaces an existing same-id one', () => {
+      const first = workspaceReducer(openProject(), {
+        type: 'stateCandidateCreated',
+        projectId: 'project-1',
+        candidate: stateCandidate,
+      })
+      expect(first.stateCandidates.map(candidate => candidate.id)).toEqual(['state-candidate-1'])
+
+      const second: StateCandidate = {
+        ...stateCandidate,
+        id: 'state-candidate-2',
+        created_at: '2026-08-10T00:06:00Z',
+      }
+      const withTwo = workspaceReducer(first, {
+        type: 'stateCandidateCreated',
+        projectId: 'project-1',
+        candidate: second,
+      })
+      expect(withTwo.stateCandidates.map(candidate => candidate.id)).toEqual([
+        'state-candidate-2',
+        'state-candidate-1',
+      ])
+
+      const regenerated: StateCandidate = {
+        ...stateCandidate,
+        created_at: '2026-08-10T00:07:00Z',
+      }
+      const deduped = workspaceReducer(withTwo, {
+        type: 'stateCandidateCreated',
+        projectId: 'project-1',
+        candidate: regenerated,
+      })
+      expect(deduped.stateCandidates.map(candidate => candidate.id)).toEqual([
+        'state-candidate-1',
+        'state-candidate-2',
+      ])
+    })
+
+    it('drops a state candidate created for a different project', () => {
+      const after = workspaceReducer(openProject(), {
+        type: 'stateCandidateCreated',
+        projectId: 'project-2',
+        candidate: stateCandidate,
+      })
+      expect(after.stateCandidates).toEqual([])
+    })
+
+    it('joins an auto-generated state candidate after accepting a chapter candidate', () => {
+      const result: AcceptResult = {
+        chapter: { ...project.chapters[0], canon_text: candidate.content, revision: 3 },
+        candidate: { ...candidate, status: 'accepted', accepted_at: '2026-08-10T00:02:00Z' },
+        commit: {
+          id: 'commit-1', chapter_id: 'chapter-1', candidate_id: 'candidate-1',
+          chapter_revision: 3, rollback_text: '作者正文', committed_text: candidate.content,
+          created_at: '2026-08-10T00:02:00Z',
+        },
+        state_snapshot: {
+          id: 'state-1', project_id: 'project-1', chapter_id: 'chapter-1',
+          chapter_revision: 3, created_at: '2026-08-10T00:02:00Z',
+          state: { chapter_revision: 3, word_count: 18, active_characters: ['沈砚'], introduced_facts: ['广播再次响起'] },
+        },
+        state_candidate: stateCandidate,
+      }
+
+      const accepted = workspaceReducer(openProject(), {
+        type: 'candidateAccepted',
+        result,
+      })
+
+      expect(accepted.stateCandidates.map(candidate => candidate.id)).toEqual(['state-candidate-1'])
+      expect(accepted.appliedState).toBeNull()
+    })
+
+    it('joins the state candidate even for an accept of a non-active chapter', () => {
+      const chapterTwo: Chapter = {
+        id: 'chapter-2',
+        project_id: 'project-1',
+        number: 2,
+        title: '第二章',
+        canon_text: '',
+        revision: 0,
+        created_at: '2026-08-10T00:10:00Z',
+        updated_at: '2026-08-10T00:10:00Z',
+      }
+      const twoChapterProject: Project = {
+        ...project,
+        chapters: [project.chapters[0], chapterTwo],
+      }
+      // chapter-1 stays active while the accept lands for chapter-2 of the
+      // same project; the state candidate is project-level so it still joins.
+      const opened = workspaceReducer(initialWorkspaceState, {
+        type: 'projectSelected',
+        project: twoChapterProject,
+      })
+      const result: AcceptResult = {
+        chapter: { ...chapterTwo, canon_text: '第二章正文', revision: 1 },
+        candidate: { ...candidate, chapter_id: 'chapter-2', content: '第二章正文' },
+        commit: {
+          id: 'commit-2', chapter_id: 'chapter-2', candidate_id: 'candidate-1',
+          chapter_revision: 1, rollback_text: '', committed_text: '第二章正文',
+          created_at: '2026-08-10T00:11:00Z',
+        },
+        state_snapshot: {
+          id: 'state-2', project_id: 'project-1', chapter_id: 'chapter-2',
+          chapter_revision: 1, created_at: '2026-08-10T00:11:00Z',
+          state: { chapter_revision: 1, word_count: 6, active_characters: [], introduced_facts: [] },
+        },
+        state_candidate: { ...stateCandidate, chapter_id: 'chapter-2' },
+      }
+
+      const accepted = workspaceReducer(opened, { type: 'candidateAccepted', result })
+
+      expect(accepted.activeChapterId).toBe('chapter-1')
+      expect(accepted.stateCandidates.map(candidate => candidate.id)).toEqual(['state-candidate-1'])
+    })
+
+    it('leaves the list untouched when no state candidate is attached', () => {
+      const result: AcceptResult = {
+        chapter: { ...project.chapters[0], canon_text: candidate.content, revision: 3 },
+        candidate: { ...candidate, status: 'accepted', accepted_at: '2026-08-10T00:02:00Z' },
+        commit: {
+          id: 'commit-1', chapter_id: 'chapter-1', candidate_id: 'candidate-1',
+          chapter_revision: 3, rollback_text: '作者正文', committed_text: candidate.content,
+          created_at: '2026-08-10T00:02:00Z',
+        },
+        state_snapshot: {
+          id: 'state-1', project_id: 'project-1', chapter_id: 'chapter-1',
+          chapter_revision: 3, created_at: '2026-08-10T00:02:00Z',
+          state: { chapter_revision: 3, word_count: 18, active_characters: ['沈砚'], introduced_facts: ['广播再次响起'] },
+        },
+        state_candidate: null,
+      }
+
+      const accepted = workspaceReducer(openProject(), { type: 'candidateAccepted', result })
+
+      expect(accepted.stateCandidates).toEqual([])
+    })
+
+    it('a failed action resets the state busy flag', () => {
+      const started = workspaceReducer(initialWorkspaceState, { type: 'stateApplyStarted' })
+      expect(started.stateBusy).toBe(true)
+
+      const failed = workspaceReducer(started, { type: 'failed', message: '本地服务请求失败' })
+
+      expect(failed.stateBusy).toBe(false)
+    })
+
+    it('switching projects resets the state fields', () => {
+      const withState = workspaceReducer(openProject(), {
+        type: 'appliedStateLoaded',
+        projectId: 'project-1',
+        appliedState,
+      })
+      const withCandidate = workspaceReducer(withState, {
+        type: 'stateCandidateCreated',
+        projectId: 'project-1',
+        candidate: stateCandidate,
+      })
+      const busy = workspaceReducer(withCandidate, { type: 'stateApplyStarted' })
+      expect(busy.appliedState).not.toBeNull()
+      expect(busy.stateCandidates).not.toEqual([])
+      expect(busy.stateBusy).toBe(true)
+
+      const reselected = workspaceReducer(busy, {
+        type: 'projectSelected',
+        project: { ...project, id: 'project-2' },
+      })
+
+      expect(reselected.appliedState).toBeNull()
+      expect(reselected.stateCandidates).toEqual([])
+      expect(reselected.stateBusy).toBe(false)
+    })
+
+    it('detects whether the applied state is stale via its canon fingerprint', () => {
+      expect(isAppliedStateStale(null, project)).toBe(false)
+
+      const revision = project.chapters[0].revision
+      const matching: AppliedState = {
+        ...appliedState,
+        canon_fingerprint: [['chapter-1', revision]],
+      }
+      expect(isAppliedStateStale(matching, project)).toBe(false)
+
+      // An earlier chapter edit moves the fingerprint: state is stale even
+      // though the source chapter itself is untouched (transitive staleness).
+      const mismatched: AppliedState = {
+        ...appliedState,
+        canon_fingerprint: [['chapter-1', revision + 1]],
+      }
+      expect(isAppliedStateStale(mismatched, project)).toBe(true)
+
+      const missingChapter: AppliedState = {
+        ...appliedState,
+        canon_fingerprint: [['chapter-missing', 1]],
+      }
+      expect(isAppliedStateStale(missingChapter, project)).toBe(true)
+
+      // A legacy applied state without a fingerprint is never silently fresh.
+      const legacy: AppliedState = { ...appliedState, canon_fingerprint: null }
+      expect(isAppliedStateStale(legacy, project)).toBe(true)
+    })
+
+    it('diffs character knowledge by name and set-differences the lists', () => {
+      const before: NarrativeState = {
+        characters: [
+          { name: '沈砚', knowledge: '旧知识' },
+          { name: '林见鹿', knowledge: '保持不变' },
+        ],
+        world_facts: ['记忆无法伪造', '大陆分裂'],
+        plot_threads: ['调查船的失踪'],
+        foreshadows: ['预感风暴将至'],
+      }
+      const after: NarrativeState = {
+        characters: [
+          { name: '林见鹿', knowledge: '保持不变' },
+          { name: '周循', knowledge: '新角色知识' },
+        ],
+        world_facts: ['记忆无法伪造', '港口的禁航令'],
+        plot_threads: ['调查船的失踪', '寻找信号源'],
+        foreshadows: ['预感风暴将至'],
+      }
+
+      const diff = diffNarrativeState(before, after)
+
+      expect(diff.characters).toEqual([
+        { name: '林见鹿', before: '保持不变', after: '保持不变' },
+        { name: '周循', before: null, after: '新角色知识' },
+        { name: '沈砚', before: '旧知识', after: null },
+      ])
+      expect(diff.addedWorldFacts).toEqual(['港口的禁航令'])
+      expect(diff.removedWorldFacts).toEqual(['大陆分裂'])
+      expect(diff.addedPlotThreads).toEqual(['寻找信号源'])
+      expect(diff.removedPlotThreads).toEqual([])
+      expect(diff.addedForeshadows).toEqual([])
+      expect(diff.removedForeshadows).toEqual([])
+    })
+
+    it('diffs against a missing previous state as all-new and deduplicates', () => {
+      const diff = diffNarrativeState(null, {
+        ...narrativeState,
+        world_facts: ['记忆无法伪造', '记忆无法伪造'],
+      })
+
+      expect(diff.characters).toEqual([
+        { name: '沈砚', before: null, after: '负责接收记忆的调查员。' },
+      ])
+      expect(diff.addedWorldFacts).toEqual(['记忆无法伪造'])
+      expect(diff.addedPlotThreads).toEqual(['调查船的失踪'])
+      expect(diff.addedForeshadows).toEqual(['预感风暴将至'])
+      expect(diff.removedWorldFacts).toEqual([])
+      expect(diff.removedPlotThreads).toEqual([])
+      expect(diff.removedForeshadows).toEqual([])
+    })
+  })
+
+  describe('switch chapter flow', () => {
+    const chapterTwo: Chapter = {
+      id: 'chapter-2',
+      project_id: 'project-1',
+      number: 2,
+      title: '第二章',
+      canon_text: '',
+      revision: 0,
+      created_at: '2026-08-10T00:10:00Z',
+      updated_at: '2026-08-10T00:10:00Z',
+    }
+
+    it('switches immediately when the draft is clean', async () => {
+      const events: string[] = []
+      const result = await switchChapterFlow(
+        'chapter-2',
+        false,
+        async () => { events.push('save'); return null },
+        action => { events.push(`dispatch:${action.type}`) },
+      )
+      expect(events).toEqual(['dispatch:chapterSelected'])
+      expect(result).toBeNull()
+    })
+
+    it('flushes the dirty draft, then switches on success', async () => {
+      const events: string[] = []
+      const saved: Chapter = { ...project.chapters[0], canon_text: '保存的正文', revision: 3 }
+      const result = await switchChapterFlow(
+        'chapter-2',
+        true,
+        async () => { events.push('save'); return saved },
+        action => { events.push(`dispatch:${action.type}`) },
+      )
+      expect(events).toEqual(['save', 'dispatch:chapterSelected'])
+      expect(result).toEqual(saved)
+    })
+
+    it('aborts the switch when the flush fails: no dispatch, draft survives', async () => {
+      const events: string[] = []
+      const result = await switchChapterFlow(
+        'chapter-2',
+        true,
+        async () => { events.push('save'); return null },
+        action => { events.push(`dispatch:${action.type}`) },
+      )
+      expect(events).toEqual(['save'])
+      expect(result).toBeNull()
+    })
+
+    it('never dispatches chapterSelected when the save throws', async () => {
+      const events: string[] = []
+      await expect(switchChapterFlow(
+        'chapter-2',
+        true,
+        async () => { events.push('save'); throw new TypeError('boom') },
+        action => { events.push(`dispatch:${action.type}`) },
+      )).rejects.toBeInstanceOf(TypeError)
+      expect(events).toEqual(['save'])
+    })
+
+    it('keeps a late save of the old chapter from painting onto the new one', () => {
+      const twoChapterProject: Project = {
+        ...project,
+        chapters: [project.chapters[0], chapterTwo],
+      }
+      const opened = workspaceReducer(initialWorkspaceState, {
+        type: 'projectSelected',
+        project: twoChapterProject,
+      })
+      const switched = workspaceReducer(opened, {
+        type: 'chapterSelected',
+        chapterId: 'chapter-2',
+      })
+      expect(switched.activeChapterId).toBe('chapter-2')
+      expect(switched.draftText).toBe('')
+
+      // A save response for chapter-1 (the chapter we left) arrives late:
+      // it updates the library copy only, never the current draft.
+      const lateSave: Chapter = {
+        ...project.chapters[0],
+        canon_text: '第一章的迟到保存',
+        revision: 3,
+        updated_at: '2026-08-10T00:20:00Z',
+      }
+      const afterLate = workspaceReducer(switched, {
+        type: 'chapterSaved',
+        chapter: lateSave,
+        savedText: '第一章的迟到保存',
+      })
+
+      expect(afterLate.activeChapterId).toBe('chapter-2')
+      expect(afterLate.draftText).toBe('')
+      // The active project view is untouched…
+      expect(afterLate.activeProject?.chapters[0].canon_text).toBe('作者正文')
+      // …while the library copy carries the late save of the old chapter.
+      const libraryCopy = afterLate.projects.find(project => project.id === 'project-1')
+      expect(libraryCopy?.chapters[0].canon_text).toBe('第一章的迟到保存')
     })
   })
 })

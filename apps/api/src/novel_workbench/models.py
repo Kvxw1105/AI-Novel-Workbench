@@ -66,6 +66,7 @@ class AcceptResult:
     candidate: Candidate
     commit: Commit
     state_snapshot: NarrativeStateSnapshot
+    state_candidate: StateCandidate | None = None
 
 
 @dataclass(frozen=True)
@@ -117,4 +118,43 @@ class Blueprint:
 class BlueprintAcceptResult:
     blueprint: Blueprint
     candidate: BlueprintCandidate
+
+
+@dataclass(frozen=True)
+class StateCandidate:
+    id: str
+    project_id: str
+    chapter_id: str
+    chapter_revision: int
+    source_commit_id: str | None
+    state: dict[str, Any]
+    status: str
+    created_at: str
+    accepted_at: str | None
+    # Stable fingerprint of every Canon chapter revision up to (and including)
+    # the source chapter — the full dependency the extracted state was derived
+    # from. ``None`` marks a legacy row that predates fingerprinting and must
+    # never be treated as fresh.
+    canon_fingerprint: tuple[tuple[str, int], ...] | None = None
+
+
+@dataclass(frozen=True)
+class AppliedState:
+    id: str
+    project_id: str
+    version: int
+    state: dict[str, Any]
+    source_candidate_id: str
+    source_chapter_id: str
+    source_chapter_revision: int
+    source_commit_id: str | None
+    created_at: str
+    updated_at: str
+    canon_fingerprint: tuple[tuple[str, int], ...] | None = None
+
+
+@dataclass(frozen=True)
+class StateAcceptResult:
+    applied_state: AppliedState
+    candidate: StateCandidate
 
