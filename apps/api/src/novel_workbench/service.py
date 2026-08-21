@@ -16,6 +16,8 @@ class StateExtractor(Protocol):
 
 
 class DeterministicModelAdapter:
+    provider_name = "deterministic-local"
+
     def generate(self, *, chapter: Chapter, instruction: str) -> str:
         lead = "\n\n" if chapter.canon_text else ""
         return (

@@ -8,13 +8,14 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 
+from . import adapters
 from .repository import (
     NovelRepository,
     RepositoryNotFoundError,
     StaleRevisionError,
 )
 from .schemas import CandidateCreate, ChapterUpdate, ProjectCreate
-from .service import CreationService, DeterministicModelAdapter, StaleCandidateError
+from .service import CreationService, StaleCandidateError
 
 
 def _not_found(resource: str, resource_id: str) -> HTTPException:
@@ -45,7 +46,8 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
         or os.environ.get("NOVEL_WORKBENCH_DB", "data/workbench.db")
     )
     repository = NovelRepository(resolved_path)
-    service = CreationService(repository, DeterministicModelAdapter())
+    model_adapter = adapters.build_model_adapter()
+    service = CreationService(repository, model_adapter)
     app = FastAPI(title="AI Novel Workbench Local API", version="0.1.0")
     app.state.repository = repository
     app.state.creation_service = service
@@ -67,7 +69,7 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
         return {
             "status": "ok",
             "storage": "sqlite",
-            "model_provider": "deterministic-local",
+            "model_provider": model_adapter.provider_name,
         }
 
     @app.get("/api/projects")

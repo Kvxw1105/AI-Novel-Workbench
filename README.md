@@ -71,7 +71,7 @@ pnpm dev
 powershell -ExecutionPolicy Bypass -File scripts/stop-dev.ps1
 ```
 
-默认数据库位于 `data/workbench.db`，已被 Git 忽略。模型供应商配置与密钥不会写入数据库；当前默认使用无需密钥的 `deterministic-local` 适配器。
+默认数据库位于 `data/workbench.db`，已被 Git 忽略。模型供应商配置与密钥不会写入数据库；默认使用无需密钥的 `deterministic-local` 适配器。若要启用真实模型，将 `NOVEL_WORKBENCH_MODEL_PROVIDER=openai-compatible` 并设置 `NOVEL_WORKBENCH_OPENAI_BASE_URL`、`NOVEL_WORKBENCH_OPENAI_MODEL`、`NOVEL_WORKBENCH_OPENAI_API_KEY`（密钥仅从进程环境注入，勿提交到仓库或写入数据库/日志）；缺配置会明确失败而不会静默降级。
 
 生产构建与静态检查：
 
