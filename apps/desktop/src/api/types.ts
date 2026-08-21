@@ -127,6 +127,10 @@ export type CandidateMetrics = {
   overall_score: number
   dimensions: EvaluatorDimension[]
   issues: string[]
+  /** True when the input exceeded the evaluation window: scores describe the
+   *  sampled prefix, and issues carry a "sampled:" entry. */
+  sampled: boolean
+  sampled_input_chars: number
   evaluated_at: string
 }
 
@@ -138,6 +142,9 @@ export type GeneratorCandidate = Candidate & {
 
 export type CandidateBatch = {
   chapter_id: string
+  /** Unique id of this generation request; two identical requests have
+   *  different batch_id but may share batch_fingerprint. */
+  batch_id: string
   source_revision: number
   requested_count: number
   calls_made: number
@@ -150,6 +157,7 @@ export type CandidateBatch = {
 export type CandidateListItem = {
   candidate: Candidate
   context: {
+    batch_id: string
     batch_fingerprint: string
     index_in_batch: number
     requested_count: number

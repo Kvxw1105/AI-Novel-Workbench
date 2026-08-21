@@ -508,3 +508,36 @@ it('maps a transitively stale state candidate to a 409 ApiError', async () => {
     })
   })
 })
+
+describe('cross-origin intent header', () => {
+  it('attaches the X-Requested-With intent header to mutating requests', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(project), { status: 201 }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    await client.createProject({
+      title: '烬海回声',
+      premise: '失踪科考船发送调查员的私人记忆',
+      genre: '近未来悬疑',
+    })
+
+    const init = fetcher.mock.calls[0][1] as RequestInit
+    const headers = new Headers(init.headers)
+    expect(headers.get('X-Requested-With')).toBe('ai-novel-workbench')
+  })
+
+  it('attaches the intent header to read requests as well', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ status: 'ok', storage: 'sqlite', model_provider: 'deterministic-local' }), { status: 200 }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    await client.health()
+
+    const init = fetcher.mock.calls[0][1] as RequestInit
+    const headers = new Headers(init.headers)
+    expect(headers.get('X-Requested-With')).toBe('ai-novel-workbench')
+    expect(headers.get('Content-Type')).toBeNull()
+  })
+})

@@ -226,9 +226,16 @@ function App() {
   }
 
   const switchChapter = useCallback(async (chapterId: string) => {
+<<<<<<< HEAD
     // Flush any unsaved edits to the current chapter before leaving it. The
     // flow aborts on a failed save, so chapter A's in-flight draft is never
     // lost and never gets painted onto chapter B.
+=======
+    // Flush any unsaved edits to the current chapter before leaving it, so
+    // chapter A's in-flight work never gets painted onto chapter B. A failed
+    // or stale save aborts the switch and keeps the current draft (see
+    // switchChapterFlow).
+>>>>>>> f4182dd (fix: Pi review — switch abort, batch run id, bounded evaluator, CSRF guard)
     await switchChapterFlow(chapterId, state.dirty, saveDraft, dispatch)
   }, [state.dirty, saveDraft])
 

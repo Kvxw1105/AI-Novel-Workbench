@@ -496,3 +496,55 @@ def test_concurrent_reject_accept_single_winner(tmp_path: Path):
         else:
             assert final_candidate["status"] == "rejected"
             assert chapter["revision"] == 0
+
+# ---------------------------------------------------------------------------
+# Batch identity: run id is unique per request, fingerprint is content-scoped
+# ---------------------------------------------------------------------------
+
+
+def test_two_identical_batches_are_separate_batches(client):
+    chapter_id = create_project(client)["chapters"][0]["id"]
+
+    first = batch_candidates(client, chapter_id, count=2).json()
+    second = batch_candidates(client, chapter_id, count=2).json()
+
+    # Same content-addressed fingerprint (identical chapter revision +
+    # instruction + provider + count)…
+    assert first["batch_fingerprint"] == second["batch_fingerprint"]
+    # …but a unique run id per request: the two batches never merge.
+    assert first["batch_id"] != second["batch_id"]
+
+    items = client.get(f"/api/chapters/{chapter_id}/candidates").json()
+    assert len(items) == 4
+    first_run, second_run = first["batch_id"], second["batch_id"]
+
+    # Newest batch first, each batch in generation order:
+    # [second 0, second 1] then [first 0, first 1].
+    assert [item["context"]["batch_id"] for item in items] == [
+        second_run, second_run, first_run, first_run,
+    ]
+    assert [item["context"]["index_in_batch"] for item in items] == [0, 1, 0, 1]
+
+
+def test_identical_batches_stay_separate_after_restart(tmp_path: Path):
+    from novel_workbench.api import create_app
+
+    database_path = tmp_path / "restart-identity.db"
+    with TestClient(create_app(database_path)) as first_client:
+        chapter_id = create_project(first_client)["chapters"][0]["id"]
+        first = batch_candidates(first_client, chapter_id).json()
+        second = batch_candidates(first_client, chapter_id).json()
+        first_run = first["batch_id"]
+        second_run = second["batch_id"]
+
+    with TestClient(create_app(database_path)) as restarted_client:
+        items = restarted_client.get(f"/api/chapters/{chapter_id}/candidates").json()
+
+    assert len(items) == 4
+    # The persisted run ids survive the restart unchanged: still two batches,
+    # still newest first, still in generation order.
+    assert [item["context"]["batch_id"] for item in items] == [
+        second_run, second_run, first_run, first_run,
+    ]
+    assert [item["context"]["index_in_batch"] for item in items] == [0, 1, 0, 1]
+    assert all(item["metrics"] is not None for item in items)

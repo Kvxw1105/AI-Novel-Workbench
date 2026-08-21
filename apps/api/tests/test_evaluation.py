@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import tracemalloc
+
 import pytest
 
 from novel_workbench import evaluation as evaluation_module
@@ -187,8 +189,11 @@ def test_eval_to_dict_round_trip():
         "overall_score",
         "dimensions",
         "issues",
+        "sampled",
+        "sampled_input_chars",
         "evaluated_at",
     }
+    assert data["sampled"] is False
     assert len(data["dimensions"]) == 4
     assert set(data["dimensions"][0]) == {"name", "score", "status", "detail", "evidence"}
 
@@ -198,6 +203,64 @@ def test_eval_to_dict_round_trip():
     assert metrics.evaluator_version == "1.0.0"
     assert metrics.overall_score == result.overall_score
     assert metrics.disclaimer == DISCLAIMER
+    assert metrics.sampled is False
 
     assert metrics_to_dict(metrics) == data
     assert evaluation_module.MAX_ISSUES == 5
+
+# ---------------------------------------------------------------------------
+# Bounded evaluation window: sampling + memory shape
+# ---------------------------------------------------------------------------
+
+
+def test_oversized_input_is_sampled_and_flagged():
+    continuation = "他记住了坐标。雾里广播再次响起。" * 100_000
+    result = evaluate(continuation, "广播 坐标")
+
+    assert result.sampled is True
+    assert result.sampled_input_chars == evaluation_module.EVALUATION_MAX_CHARS
+    assert any(issue.startswith("sampled:") for issue in result.issues)
+    for dimension in result.dimensions:
+        assert dimension.evidence["sampled"] is True
+
+
+def test_sampled_result_matches_prefix_window_evaluation():
+    # Sampling is a deterministic prefix window, not a random draw: every
+    # scored dimension of an oversized input equals the same dimension scored
+    # on the windowed prefix alone.
+    full = "雾起，" * 40_000 + "灯灭。" * 40_000
+    prefix = full[: evaluation_module.EVALUATION_MAX_CHARS]
+
+    full_result = evaluate(full, "雾 灯")
+    prefix_result = evaluate(prefix, "雾 灯")
+    assert full_result.sampled is True
+    assert prefix_result.sampled is False
+    for full_dim, prefix_dim in zip(full_result.dimensions, prefix_result.dimensions):
+        assert full_dim.name == prefix_dim.name
+        assert full_dim.score == prefix_dim.score
+        assert full_dim.status == prefix_dim.status
+        assert full_dim.detail == prefix_dim.detail
+
+
+def test_sampled_evaluation_is_stable_across_runs():
+    continuation = "重复的句子出现了。重复的句子出现了。" * 50_000
+    first = eval_to_dict(evaluate(continuation, "句子"))
+    second = eval_to_dict(evaluate(continuation, "句子"))
+    first.pop("evaluated_at")
+    second.pop("evaluated_at")
+    assert first == second
+
+
+def test_megabyte_input_evaluation_is_memory_bounded():
+    # ~1MB of text, close to the provider response ceiling: evaluation must
+    # process only the evaluation window and never materialise memory
+    # proportional to the input. The ceiling is a loose byte bound (no timing
+    # threshold), proving input-size independence without wall-clock flakiness.
+    continuation = "雾里的广播响起。他记住了坐标。" * 60_000
+    tracemalloc.start()
+    try:
+        evaluate(continuation, "广播 坐标")
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 64 * 1024 * 1024

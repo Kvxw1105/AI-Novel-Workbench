@@ -64,10 +64,24 @@ from .models import CandidateMetrics
 # overall_score is the mean of non-"na" dimension scores (empty text -> 0.0).
 # issues collect one f"{name}: {detail}" line per fail/warn dimension, capped
 # at MAX_ISSUES.
+#
+# Memory bound: every metric runs single-pass linear scans over at most
+# EVALUATION_MAX_CHARS characters (the leading window of the continuation) —
+# no full-text copies and no object lists proportional to the input size. A
+# provider may return up to ~1MB of text, so evaluation must stay bounded
+# regardless of output size. When the input exceeds the window the result is
+# flagged ``sampled`` and an explanatory entry is prepended to issues: scores
+# then describe the sampled window, never the whole text.
 
 EVALUATOR_VERSION = "1.0.0"
 DISCLAIMER = "机械指标，仅反映可计算的文本特征，不代表文学质量判断。"
 MAX_ISSUES = 5
+
+# Deterministic evaluation window: metrics only ever process the first
+# EVALUATION_MAX_CHARS characters of a continuation. Chosen far below the
+# ~1MB provider response ceiling so worst-case evaluation is bounded no
+# matter how much the provider returns.
+EVALUATION_MAX_CHARS = 60_000
 
 # length
 LENGTH_PASS_MIN = 100
@@ -115,21 +129,36 @@ class EvaluationResult:
     dimensions: tuple[EvaluationDimension, ...]
     overall_score: float  # mean of non-na dimension scores
     issues: tuple[str, ...]  # "name: detail" per fail/warn dimension, capped
+    sampled: bool  # True when input exceeded the evaluation window
+    sampled_input_chars: int  # raw chars of the (windowed) evaluated input
     evaluated_at: str  # ISO-8601 UTC
 
 
 class CandidateEvaluator:
     def evaluate(self, *, continuation: str, instruction: str) -> EvaluationResult:
-        """Score a continuation against mechanical, deterministic metrics."""
+        """Score a continuation against mechanical, deterministic metrics.
+
+        Memory-bounded: only the first :data:`EVALUATION_MAX_CHARS` characters
+        are processed through linear scans. Inputs beyond the window produce a
+        ``sampled`` result (see module docstring) and never raise.
+        """
+        raw_length = len(continuation)
+        text = continuation[:EVALUATION_MAX_CHARS]
+        sampled = raw_length > EVALUATION_MAX_CHARS
         dimensions = (
-            self._evaluate_length(continuation),
-            self._evaluate_repetition(continuation),
-            self._evaluate_paragraph_rhythm(continuation),
-            self._evaluate_instruction_adherence(continuation, instruction),
+            self._evaluate_length(text, sampled),
+            self._evaluate_repetition(text, sampled),
+            self._evaluate_paragraph_rhythm(text, sampled),
+            self._evaluate_instruction_adherence(text, instruction, sampled),
         )
         scored = [dimension.score for dimension in dimensions if dimension.status != "na"]
         overall_score = sum(scored) / len(scored) if scored else 0.0
         issues: list[str] = []
+        if sampled:
+            issues.append(
+                f"sampled: 正文超 {EVALUATION_MAX_CHARS} 字符，评价基于前 "
+                f"{EVALUATION_MAX_CHARS} 字符采样，非全量。"
+            )
         for dimension in dimensions:
             if dimension.status in ("fail", "warn"):
                 issues.append(f"{dimension.name}: {dimension.detail}")
@@ -142,15 +171,19 @@ class CandidateEvaluator:
             dimensions=dimensions,
             overall_score=overall_score,
             issues=tuple(issues),
+            sampled=sampled,
+            sampled_input_chars=len(text),
             evaluated_at=datetime.now(UTC).isoformat(timespec="microseconds"),
         )
 
     @staticmethod
     def _char_count(text: str) -> int:
-        return len(_WHITESPACE_RE.sub("", text))
+        # Linear scan, O(1) memory: never materialise a whitespace-stripped
+        # copy of the (possibly megabyte-sized) text.
+        return sum(1 for ch in text if not ch.isspace())
 
-    def _evaluate_length(self, continuation: str) -> EvaluationDimension:
-        char_count = self._char_count(continuation)
+    def _evaluate_length(self, text: str, sampled: bool) -> EvaluationDimension:
+        char_count = self._char_count(text)
         if char_count >= LENGTH_PASS_MIN:
             status = "pass"
             detail = f"正文非空白字符 {char_count} 个，达到 {LENGTH_PASS_MIN} 字下限。"
@@ -171,16 +204,47 @@ class CandidateEvaluator:
             score=min(1.0, char_count / LENGTH_PASS_MIN),
             status=status,
             detail=detail,
-            evidence={"char_count": char_count},
+            evidence={"char_count": char_count, "sampled": sampled},
         )
 
-    def _evaluate_repetition(self, continuation: str) -> EvaluationDimension:
-        sentences = [
-            sentence
-            for part in _SENTENCE_SPLIT_RE.split(continuation)
-            if (sentence := _WHITESPACE_RE.sub("", part))
-        ]
-        if not sentences:
+    def _evaluate_repetition(self, text: str, sampled: bool) -> EvaluationDimension:
+        # Single linear pass, O(window) memory: sentences are accumulated in
+        # one reusable buffer (no split() list of every sentence) and the
+        # repeated-sentence count only needs the number of extra occurrences.
+        # Character bigrams are counted with a rolling previous char, never by
+        # slicing a list of two-char strings out of the text.
+        sentence_counts: Counter[str] = Counter()
+        current: list[str] = []
+        total_sentences = 0
+        repeated_sentences = 0
+        total_bigrams = 0
+        bigram_counts: Counter[str] = Counter()
+        prev = ""
+        for ch in text:
+            if ch.isspace():
+                continue
+            if prev:
+                bigram = prev + ch
+                bigram_counts[bigram] += 1
+                total_bigrams += 1
+            prev = ch
+            if ch in "。！？…\n":
+                sentence = "".join(current)
+                if sentence:
+                    total_sentences += 1
+                    sentence_counts[sentence] += 1
+                    if sentence_counts[sentence] > 1:
+                        repeated_sentences += 1
+                current = []
+            else:
+                current.append(ch)
+        sentence = "".join(current)
+        if sentence:
+            total_sentences += 1
+            sentence_counts[sentence] += 1
+            if sentence_counts[sentence] > 1:
+                repeated_sentences += 1
+        if not total_sentences:
             return EvaluationDimension(
                 name="repetition",
                 score=0.0,
@@ -192,17 +256,13 @@ class CandidateEvaluator:
                     "sentence_dup_ratio": 0.0,
                     "top_bigram": "",
                     "top_bigram_rate": 0.0,
+                    "sampled": sampled,
                 },
             )
-        counts = Counter(sentences)
-        repeated_sentences = sum(count - 1 for count in counts.values() if count > 1)
-        sentence_dup_ratio = repeated_sentences / len(sentences)
-
-        compact = _WHITESPACE_RE.sub("", continuation)
-        bigrams = [compact[i : i + 2] for i in range(len(compact) - 1)]
-        if bigrams:
-            top_bigram, top_count = Counter(bigrams).most_common(1)[0]
-            top_bigram_rate = top_count / len(bigrams)
+        sentence_dup_ratio = repeated_sentences / total_sentences
+        if total_bigrams:
+            top_bigram, top_count = bigram_counts.most_common(1)[0]
+            top_bigram_rate = top_count / total_bigrams
         else:
             top_bigram, top_bigram_rate = "", 0.0
 
@@ -236,31 +296,26 @@ class CandidateEvaluator:
             status=status,
             detail=detail,
             evidence={
-                "total_sentences": len(sentences),
+                "total_sentences": total_sentences,
                 "repeated_sentences": repeated_sentences,
                 "sentence_dup_ratio": sentence_dup_ratio,
                 "top_bigram": top_bigram,
                 "top_bigram_rate": top_bigram_rate,
+                "sampled": sampled,
             },
         )
 
-    def _evaluate_paragraph_rhythm(self, continuation: str) -> EvaluationDimension:
-        paragraphs = [
-            paragraph.strip()
-            for paragraph in continuation.split("\n")
-            if paragraph.strip()
-        ]
-        if len(paragraphs) >= RHYTHM_MIN_UNITS:
-            units = paragraphs
+    def _evaluate_paragraph_rhythm(self, text: str, sampled: bool) -> EvaluationDimension:
+        # Linear scans building only a list of unit lengths (ints), never a
+        # list of unit strings for the whole text.
+        paragraph_lengths = _unit_lengths(text, "\n")
+        if len(paragraph_lengths) >= RHYTHM_MIN_UNITS:
+            lengths = paragraph_lengths
             unit_kind = "paragraph"
         else:
-            units = list(
-                _WHITESPACE_RE.sub("", part)
-                for part in _SENTENCE_SPLIT_RE.split(continuation)
-                if _WHITESPACE_RE.sub("", part)
-            )
+            lengths = _unit_lengths(text, "。！？…\n")
             unit_kind = "sentence"
-        if len(units) < RHYTHM_MIN_UNITS:
+        if len(lengths) < RHYTHM_MIN_UNITS:
             return EvaluationDimension(
                 name="paragraph_rhythm",
                 score=0.0,
@@ -271,12 +326,12 @@ class CandidateEvaluator:
                 ),
                 evidence={
                     "unit_kind": unit_kind,
-                    "unit_count": len(units),
+                    "unit_count": len(lengths),
                     "mean_length": 0.0,
                     "cv": None,
+                    "sampled": sampled,
                 },
             )
-        lengths = [len(unit) for unit in units]
         mean_length = sum(lengths) / len(lengths)
         variance = sum((length - mean_length) ** 2 for length in lengths) / len(lengths)
         cv = math.sqrt(variance) / mean_length if mean_length > 0 else 0.0
@@ -309,14 +364,15 @@ class CandidateEvaluator:
             detail=detail,
             evidence={
                 "unit_kind": unit_kind,
-                "unit_count": len(units),
+                "unit_count": len(lengths),
                 "mean_length": mean_length,
                 "cv": cv,
+                "sampled": sampled,
             },
         )
 
     def _evaluate_instruction_adherence(
-        self, continuation: str, instruction: str
+        self, text: str, instruction: str, sampled: bool
     ) -> EvaluationDimension:
         tokens: list[str] = []
         for run in _TOKEN_SPLIT_RE.split(instruction):
@@ -339,16 +395,17 @@ class CandidateEvaluator:
                     "coverage": 0.0,
                     "target_length": None,
                     "length_compliance": None,
+                    "sampled": sampled,
                 },
             )
-        matched_tokens = sum(1 for token in tokens if token in continuation)
+        matched_tokens = sum(1 for token in tokens if token in text)
         coverage = matched_tokens / len(tokens)
 
         target_match = TARGET_LENGTH_RE.search(instruction)
         target_length = int(target_match.group(1)) if target_match else None
         length_compliance: float | None = None
         if target_length is not None:
-            char_count = self._char_count(continuation)
+            char_count = self._char_count(text)
             if 0.5 * target_length <= char_count <= 1.5 * target_length:
                 length_compliance = 1.0
             elif 0.25 * target_length <= char_count <= 2.0 * target_length:
@@ -389,8 +446,30 @@ class CandidateEvaluator:
                 "coverage": coverage,
                 "target_length": target_length,
                 "length_compliance": length_compliance,
+                "sampled": sampled,
             },
         )
+
+
+def _unit_lengths(text: str, delimiters: str) -> list[int]:
+    """Return the char lengths of whitespace-stripped runs between delimiters.
+
+    Single linear pass building only a list of ints (O(units) memory); never
+    materialises the units themselves, so megabyte-sized inputs stay bounded
+    by the evaluation window.
+    """
+    lengths: list[int] = []
+    current = 0
+    for ch in text:
+        if ch in delimiters:
+            if current > 0:
+                lengths.append(current)
+                current = 0
+        elif not ch.isspace():
+            current += 1
+    if current > 0:
+        lengths.append(current)
+    return lengths
 
 
 def eval_to_dict(result: EvaluationResult) -> dict[str, Any]:
@@ -402,6 +481,8 @@ def eval_to_dict(result: EvaluationResult) -> dict[str, Any]:
         "overall_score": result.overall_score,
         "dimensions": [asdict(dimension) for dimension in result.dimensions],
         "issues": list(result.issues),
+        "sampled": result.sampled,
+        "sampled_input_chars": result.sampled_input_chars,
         "evaluated_at": result.evaluated_at,
     }
 
@@ -416,6 +497,8 @@ def eval_from_dict(data: dict[str, Any], candidate_id: str) -> CandidateMetrics:
         overall_score=data["overall_score"],
         is_heuristic=data["is_heuristic"],
         disclaimer=data["disclaimer"],
+        sampled=bool(data.get("sampled", False)),
+        sampled_input_chars=int(data.get("sampled_input_chars", 0)),
         evaluated_at=data["evaluated_at"],
     )
 
@@ -429,5 +512,7 @@ def metrics_to_dict(metrics: CandidateMetrics) -> dict[str, Any]:
         "overall_score": metrics.overall_score,
         "dimensions": json.loads(metrics.dimensions_json),
         "issues": json.loads(metrics.issues_json),
+        "sampled": metrics.sampled,
+        "sampled_input_chars": metrics.sampled_input_chars,
         "evaluated_at": metrics.evaluated_at,
     }

@@ -1077,6 +1077,7 @@ describe('workspace state', () => {
     function batch(ids: string[] = ['candidate-b0', 'candidate-b1']): CandidateBatch {
       return {
         chapter_id: 'chapter-1',
+        batch_id: 'run-1',
         source_revision: 2,
         requested_count: 2,
         calls_made: 2,
@@ -1497,8 +1498,8 @@ describe('workspace state', () => {
         async () => { events.push('save'); return null },
         action => { events.push(`dispatch:${action.type}`) },
       )
-      expect(events).toEqual(['dispatch:chapterSelected'])
-      expect(result).toBeNull()
+      expect(events).toEqual(['dispatch:errorCleared', 'dispatch:chapterSelected'])
+      expect(result).toBe(true)
     })
 
     it('flushes the dirty draft, then switches on success', async () => {
@@ -1510,8 +1511,8 @@ describe('workspace state', () => {
         async () => { events.push('save'); return saved },
         action => { events.push(`dispatch:${action.type}`) },
       )
-      expect(events).toEqual(['save', 'dispatch:chapterSelected'])
-      expect(result).toEqual(saved)
+      expect(events).toEqual(['dispatch:errorCleared', 'save', 'dispatch:chapterSelected'])
+      expect(result).toBe(true)
     })
 
     it('aborts the switch when the flush fails: no dispatch, draft survives', async () => {
@@ -1522,19 +1523,20 @@ describe('workspace state', () => {
         async () => { events.push('save'); return null },
         action => { events.push(`dispatch:${action.type}`) },
       )
-      expect(events).toEqual(['save'])
-      expect(result).toBeNull()
+      expect(events).toEqual(['dispatch:errorCleared', 'save'])
+      expect(result).toBe(false)
     })
 
     it('never dispatches chapterSelected when the save throws', async () => {
       const events: string[] = []
-      await expect(switchChapterFlow(
+      const result = await switchChapterFlow(
         'chapter-2',
         true,
         async () => { events.push('save'); throw new TypeError('boom') },
         action => { events.push(`dispatch:${action.type}`) },
-      )).rejects.toBeInstanceOf(TypeError)
-      expect(events).toEqual(['save'])
+      )
+      expect(events).toEqual(['dispatch:errorCleared', 'save'])
+      expect(result).toBe(false)
     })
 
     it('keeps a late save of the old chapter from painting onto the new one', () => {
@@ -1575,5 +1577,89 @@ describe('workspace state', () => {
       const libraryCopy = afterLate.projects.find(project => project.id === 'project-1')
       expect(libraryCopy?.chapters[0].canon_text).toBe('第一章的迟到保存')
     })
+  })
+})
+
+describe('chapter switch', () => {
+  it('flushes the dirty draft before switching, in save-then-select order', async () => {
+    const events: string[] = []
+    const dispatched: WorkspaceAction[] = []
+    const result = await switchChapterFlow(
+      'chapter-2',
+      true,
+      async () => {
+        events.push('save')
+        return { ...project.chapters[0], canon_text: '已保存', revision: 3 }
+      },
+      action => {
+        if (action.type === 'chapterSelected') events.push('chapterSelected')
+        dispatched.push(action)
+      },
+    )
+
+    expect(events).toEqual(['save', 'chapterSelected'])
+    expect(result).toBe(true)
+    expect(dispatched.some(action => action.type === 'chapterSelected')).toBe(true)
+  })
+
+  it('aborts the switch when the flush save fails, keeping the current chapter and draft', async () => {
+    const dispatched: WorkspaceAction[] = []
+    const result = await switchChapterFlow(
+      'chapter-2',
+      true,
+      async () => null,
+      action => dispatched.push(action),
+    )
+
+    expect(result).toBe(false)
+    expect(dispatched.some(action => action.type === 'chapterSelected')).toBe(false)
+
+    // With no chapterSelected the reducer never replaces the current chapter
+    // or its unsaved draft.
+    const opened = workspaceReducer(initialWorkspaceState, {
+      type: 'projectSelected',
+      project,
+    })
+    const edited = workspaceReducer(opened, {
+      type: 'draftChanged',
+      text: '还未保存的草稿',
+    })
+    const after = dispatched.reduce(workspaceReducer, edited)
+    expect(after.activeChapterId).toBe('chapter-1')
+    expect(after.draftText).toBe('还未保存的草稿')
+    expect(after.dirty).toBe(true)
+  })
+
+  it('aborts the switch when the flush save throws', async () => {
+    const dispatched: WorkspaceAction[] = []
+    const result = await switchChapterFlow(
+      'chapter-2',
+      true,
+      async () => {
+        throw new Error('boom')
+      },
+      action => dispatched.push(action),
+    )
+
+    expect(result).toBe(false)
+    expect(dispatched.some(action => action.type === 'chapterSelected')).toBe(false)
+  })
+
+  it('switches without flushing when the draft is clean', async () => {
+    let saveCalled = false
+    const dispatched: WorkspaceAction[] = []
+    const result = await switchChapterFlow(
+      'chapter-2',
+      false,
+      async () => {
+        saveCalled = true
+        return null
+      },
+      action => dispatched.push(action),
+    )
+
+    expect(saveCalled).toBe(false)
+    expect(result).toBe(true)
+    expect(dispatched.some(action => action.type === 'chapterSelected')).toBe(true)
   })
 })
