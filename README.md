@@ -66,7 +66,7 @@ apps/api/.venv/Scripts/python.exe -m pip install -r apps/api/requirements-dev.tx
 powershell -ExecutionPolicy Bypass -File scripts/start.ps1
 ```
 
-`start.ps1` 先运行 `scripts/doctor.ps1` 做启动前检查（Python 环境与依赖、Node/pnpm、前端依赖、`data/` 可写、8765/5173 端口占用、模型供应商配置）；任一关键项未通过即中止并列出失败项，不会启动任何进程。通过后调用 `scripts/dev.ps1` 启动 API 与 Web（沿用既有的 `.runtime` 日志与进程记录），并轮询 `http://127.0.0.1:8765/api/health` 直到就绪。
+`start.ps1` 先运行 `scripts/doctor.ps1` 做启动前检查（Python 环境与依赖、Node/pnpm、前端依赖、`data/` 可写、8765/5173 端口占用、模型供应商配置）；任一关键项未通过即中止并列出失败项，不会启动任何进程。通过后调用 `scripts/dev.ps1` 启动 API 与 Web（沿用既有的 `.runtime` 日志与进程记录），并轮询 `http://127.0.0.1:8765/api/readiness` 直到 `status=ready`（数据库可用且模型配置齐备）才宣告启动成功。
 
 也可以单独执行检查（不启动任何进程）：
 
