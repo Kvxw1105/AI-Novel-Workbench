@@ -9,6 +9,7 @@ from fastapi import FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 
 from . import adapters
+from .models import AppliedState
 from .repository import (
     NovelRepository,
     RepositoryNotFoundError,
@@ -22,6 +23,7 @@ from .service import (
     StaleBlueprintCandidateError,
     StaleCandidateError,
 )
+from .state_service import StateCandidateStateError, StateService
 
 
 def _not_found(resource: str, resource_id: str) -> HTTPException:
@@ -57,6 +59,35 @@ def _stale_blueprint_candidate(error: StaleBlueprintCandidateError) -> HTTPExcep
     )
 
 
+def _stale_state_candidate(error: StateCandidateStateError) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail={
+            "code": "state_candidate_not_pending",
+            "candidate_id": error.candidate_id,
+            "status": error.status,
+        },
+    )
+
+
+def _applied_state_payload(
+    repository: NovelRepository, applied: AppliedState
+) -> dict[str, Any]:
+    """Serialize an applied state with a computed ``stale`` flag.
+
+    ``stale`` mirrors the service's staleness check: true when the source
+    chapter is missing (read as stale) or its revision no longer matches the
+    revision the state was derived from.
+    """
+    stale = True
+    try:
+        chapter = repository.get_chapter(applied.source_chapter_id)
+        stale = chapter.revision != applied.source_chapter_revision
+    except RepositoryNotFoundError:
+        stale = True
+    return {**asdict(applied), "stale": stale}
+
+
 # starlette renamed the 422 constant to HTTP_422_UNPROCESSABLE_CONTENT in
 # newer releases, while older starlette only ships HTTP_422_UNPROCESSABLE_ENTITY.
 # A plain int keeps the schema-error status stable across both dependency
@@ -71,12 +102,14 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
     )
     repository = NovelRepository(resolved_path)
     model_adapter = adapters.build_model_adapter()
-    service = CreationService(repository, model_adapter)
+    state_service = StateService(repository)
+    service = CreationService(repository, model_adapter, state_service=state_service)
     blueprint_service = BlueprintService(repository, model_adapter)
     app = FastAPI(title="AI Novel Workbench Local API", version="0.1.0")
     app.state.repository = repository
     app.state.creation_service = service
     app.state.blueprint_service = blueprint_service
+    app.state.state_service = state_service
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[
@@ -286,6 +319,61 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
                 detail={"code": "not_found", "resource": "blueprint"},
             )
         return asdict(blueprint)
+
+    @app.post(
+        "/api/chapters/{chapter_id}/state-candidates",
+        status_code=status.HTTP_201_CREATED,
+    )
+    def generate_state_candidate(chapter_id: str) -> dict[str, Any]:
+        try:
+            candidate = state_service.generate_candidate_for_chapter(chapter_id)
+        except RepositoryNotFoundError:
+            raise _not_found("chapter", chapter_id) from None
+        return asdict(candidate)
+
+    @app.get("/api/projects/{project_id}/state-candidates")
+    def list_state_candidates(project_id: str) -> list[dict[str, Any]]:
+        if repository.get_project(project_id) is None:
+            raise _not_found("project", project_id)
+        candidates = state_service.list_state_candidates(project_id)
+        return [asdict(candidate) for candidate in candidates]
+
+    @app.post("/api/state-candidates/{state_candidate_id}/accept")
+    def accept_state_candidate(state_candidate_id: str) -> dict[str, Any]:
+        try:
+            result = state_service.accept_state_candidate(state_candidate_id)
+        except RepositoryNotFoundError:
+            raise _not_found("state_candidate", state_candidate_id) from None
+        except StateCandidateStateError as error:
+            raise _stale_state_candidate(error) from error
+        return {
+            "applied_state": _applied_state_payload(
+                repository, result.applied_state
+            ),
+            "candidate": asdict(result.candidate),
+        }
+
+    @app.post("/api/state-candidates/{state_candidate_id}/reject")
+    def reject_state_candidate(state_candidate_id: str) -> dict[str, Any]:
+        try:
+            candidate = state_service.reject_state_candidate(state_candidate_id)
+        except RepositoryNotFoundError:
+            raise _not_found("state_candidate", state_candidate_id) from None
+        except StateCandidateStateError as error:
+            raise _stale_state_candidate(error) from error
+        return asdict(candidate)
+
+    @app.get("/api/projects/{project_id}/applied-state")
+    def get_applied_state(project_id: str) -> dict[str, Any]:
+        if repository.get_project(project_id) is None:
+            raise _not_found("project", project_id)
+        applied = state_service.get_applied_state(project_id)
+        if applied is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "not_found", "resource": "applied_state"},
+            )
+        return _applied_state_payload(repository, applied)
 
     return app
 

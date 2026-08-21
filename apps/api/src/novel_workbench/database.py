@@ -89,6 +89,31 @@ CREATE TABLE IF NOT EXISTS blueprints (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS state_candidates (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    chapter_id TEXT NOT NULL REFERENCES chapters(id) ON DELETE CASCADE,
+    chapter_revision INTEGER NOT NULL,
+    source_commit_id TEXT,
+    state_json TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('pending', 'accepted', 'rejected')),
+    created_at TEXT NOT NULL,
+    accepted_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS applied_states (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL UNIQUE REFERENCES projects(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL DEFAULT 0,
+    state_json TEXT NOT NULL,
+    source_candidate_id TEXT NOT NULL,
+    source_chapter_id TEXT NOT NULL REFERENCES chapters(id) ON DELETE CASCADE,
+    source_chapter_revision INTEGER NOT NULL,
+    source_commit_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 

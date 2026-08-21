@@ -66,6 +66,7 @@ class AcceptResult:
     candidate: Candidate
     commit: Commit
     state_snapshot: NarrativeStateSnapshot
+    state_candidate: StateCandidate | None = None
 
 
 @dataclass(frozen=True)
@@ -117,4 +118,37 @@ class Blueprint:
 class BlueprintAcceptResult:
     blueprint: Blueprint
     candidate: BlueprintCandidate
+
+
+@dataclass(frozen=True)
+class StateCandidate:
+    id: str
+    project_id: str
+    chapter_id: str
+    chapter_revision: int
+    source_commit_id: str | None
+    state: dict[str, Any]
+    status: str
+    created_at: str
+    accepted_at: str | None
+
+
+@dataclass(frozen=True)
+class AppliedState:
+    id: str
+    project_id: str
+    version: int
+    state: dict[str, Any]
+    source_candidate_id: str
+    source_chapter_id: str
+    source_chapter_revision: int
+    source_commit_id: str | None
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class StateAcceptResult:
+    applied_state: AppliedState
+    candidate: StateCandidate
 

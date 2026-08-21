@@ -1,5 +1,6 @@
 import type {
   AcceptResult,
+  AppliedState,
   Blueprint,
   BlueprintAcceptResult,
   BlueprintCandidate,
@@ -11,6 +12,8 @@ import type {
   NarrativeStateSnapshot,
   Project,
   ProjectCreate,
+  StateAcceptResult,
+  StateCandidate,
 } from './types'
 
 
@@ -107,6 +110,22 @@ export function createApiClient(
       }),
     getBlueprint: (projectId: string) =>
       request<Blueprint>(`/api/projects/${projectId}/blueprint`),
+    generateStateCandidate: (chapterId: string) =>
+      request<StateCandidate>(`/api/chapters/${chapterId}/state-candidates`, {
+        method: 'POST',
+      }),
+    listStateCandidates: (projectId: string) =>
+      request<StateCandidate[]>(`/api/projects/${projectId}/state-candidates`),
+    acceptStateCandidate: (candidateId: string) =>
+      request<StateAcceptResult>(`/api/state-candidates/${candidateId}/accept`, {
+        method: 'POST',
+      }),
+    rejectStateCandidate: (candidateId: string) =>
+      request<StateCandidate>(`/api/state-candidates/${candidateId}/reject`, {
+        method: 'POST',
+      }),
+    getAppliedState: (projectId: string) =>
+      request<AppliedState>(`/api/projects/${projectId}/applied-state`),
   }
 }
 
