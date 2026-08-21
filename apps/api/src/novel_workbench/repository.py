@@ -530,22 +530,35 @@ class NovelRepository:
         return _candidate_metrics_from_row(row) if row is not None else None
 
     def list_candidates(self, chapter_id: str) -> tuple[CandidateListItem, ...]:
-        """List a chapter's candidates, newest first, with batch metadata.
+        """List a chapter's candidates under a stable ordering contract.
 
-        Candidates created through the legacy single path have no context or
-        metrics rows, so both come back ``None`` for them; the chapter itself
-        is checked by the caller (get_chapter) before this is called.
+        Ordering guarantees (never derived from random ids or microsecond-tied
+        ``created_at`` values):
+
+        * Newest generation first. The base order is SQLite ``rowid``
+          descending, i.e. the true insertion order, which is monotonic by
+          construction and independent of wall-clock resolution.
+        * Within the same batch, candidates appear in generation order
+          (``index_in_batch`` ascending), so the UI can always tell which
+          candidate was produced first.
+        * Candidates created through the legacy single path have no batch
+          context (context/metrics come back ``None``); each forms its own
+          single-item group and never interleaves a batch.
+
+        The chapter itself is checked by the caller (get_chapter) before this
+        is called.
         """
         with self.database.connect() as connection:
             rows = connection.execute(
                 """
-                SELECT * FROM candidates
-                WHERE chapter_id = ?
-                ORDER BY created_at DESC, rowid DESC
+                SELECT rowid AS _insertion_order, c.*
+                FROM candidates c
+                WHERE c.chapter_id = ?
+                ORDER BY c.rowid DESC
                 """,
                 (chapter_id,),
             ).fetchall()
-        return tuple(
+        items = (
             CandidateListItem(
                 candidate=_candidate_from_row(row),
                 context=self.get_candidate_context(row["id"]),
@@ -553,6 +566,27 @@ class NovelRepository:
             )
             for row in rows
         )
+        # Group by batch (or by candidate for legacy rows), preserving the
+        # newest-first insertion order of the groups.
+        groups: dict[str, list[CandidateListItem]] = {}
+        for item in items:
+            key = (
+                item.context.batch_fingerprint
+                if item.context is not None
+                else item.candidate.id
+            )
+            groups.setdefault(key, []).append(item)
+        ordered: list[CandidateListItem] = []
+        for group in groups.values():
+            if group[0].context is None:
+                # Legacy single candidate: its own group of one.
+                ordered.append(group[0])
+            else:
+                # Same-batch candidates: stable generation order, not rowid.
+                ordered.extend(
+                    sorted(group, key=lambda item: item.context.index_in_batch)
+                )
+        return tuple(ordered)
 
     def reject_candidate(self, candidate_id: str) -> Candidate:
         """Mark a pending candidate as rejected.

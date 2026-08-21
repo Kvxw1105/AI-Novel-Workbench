@@ -282,11 +282,20 @@ def test_list_candidates_newest_first_with_legacy_and_batch(client):
     assert response.status_code == 200
     items = response.json()
     assert len(items) == 3
-    # Newest first: the two batch candidates, then the legacy one.
-    assert [item["candidate"]["id"] for item in items[:2]] == [
-        item["id"] for item in sorted(batch["candidates"], key=lambda c: c["id"])
+    # The batch response already carries its candidates in generation order;
+    # never sort by random candidate ids to build the expectation here.
+    first, second = batch["candidates"]
+    assert [candidate["index_in_batch"] for candidate in batch["candidates"]] == [0, 1]
+    # Ordering contract, newest first:
+    #   batch candidates in generation order, then the legacy single one.
+    assert [item["candidate"]["id"] for item in items] == [
+        first["id"],
+        second["id"],
+        legacy["id"],
     ]
-    assert items[2]["candidate"]["id"] == legacy["id"]
+    # Within the same batch, the list preserves generation order (index
+    # ascending), so the card order never depends on random ids or timestamps.
+    assert [item["context"]["index_in_batch"] for item in items[:2]] == [0, 1]
     # Legacy candidate has no batch context/metrics; batch ones do.
     assert items[2]["context"] is None
     assert items[2]["metrics"] is None
