@@ -65,7 +65,7 @@ function BlueprintDialog({ projectId, pendingBlueprint, dispatch, onClose }: Blu
     setError(null)
     try {
       const result = await apiClient.acceptBlueprintCandidate(candidate.id)
-      dispatch({ type: 'blueprintApplied', result })
+      dispatch({ type: 'blueprintApplied', projectId, result })
       onClose()
     } catch (caught) {
       setError(blueprintErrorFrom(caught))

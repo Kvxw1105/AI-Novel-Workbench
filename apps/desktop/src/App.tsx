@@ -91,7 +91,7 @@ function App() {
         apiClient.getBlueprint(projectId).catch(() => null),
       ])
       dispatch({ type: 'projectSelected', project, stateSnapshot })
-      dispatch({ type: 'blueprintLoaded', blueprint })
+      dispatch({ type: 'blueprintLoaded', projectId, blueprint })
       setBlueprintOpen(false)
       setView('workspace')
     } catch (error) {

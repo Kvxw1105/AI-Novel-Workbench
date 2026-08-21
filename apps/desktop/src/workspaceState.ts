@@ -47,9 +47,9 @@ export type WorkspaceAction =
   | { type: 'blueprintGenerationStarted' }
   | { type: 'blueprintGenerated'; candidate: BlueprintCandidate }
   | { type: 'blueprintApplyStarted' }
-  | { type: 'blueprintApplied'; result: BlueprintAcceptResult }
+  | { type: 'blueprintApplied'; projectId: string; result: BlueprintAcceptResult }
   | { type: 'blueprintDiscarded' }
-  | { type: 'blueprintLoaded'; blueprint: Blueprint | null }
+  | { type: 'blueprintLoaded'; projectId: string; blueprint: Blueprint | null }
   | { type: 'failed'; message: string }
   | { type: 'errorCleared' }
 
@@ -286,7 +286,13 @@ export function workspaceReducer(
     }
     case 'blueprintApplyStarted':
       return { ...state, blueprintBusy: true, error: null }
-    case 'blueprintApplied':
+    case 'blueprintApplied': {
+      // A late accept response for a project the user has since left must not
+      // paint that project's blueprint onto the current project; only the
+      // busy flag resets.
+      if (action.projectId !== state.activeProject?.id) {
+        return { ...state, blueprintBusy: false, error: null }
+      }
       return {
         ...state,
         appliedBlueprint: action.result.blueprint,
@@ -294,10 +300,18 @@ export function workspaceReducer(
         blueprintBusy: false,
         error: null,
       }
+    }
     case 'blueprintDiscarded':
       return { ...state, pendingBlueprint: null, blueprintBusy: false, error: null }
-    case 'blueprintLoaded':
+    case 'blueprintLoaded': {
+      // Same ownership guard as blueprintApplied: a load that resolves after
+      // the user switched projects must not overwrite the current project's
+      // applied blueprint.
+      if (action.projectId !== state.activeProject?.id) {
+        return { ...state, blueprintBusy: false, error: null }
+      }
       return { ...state, appliedBlueprint: action.blueprint, blueprintBusy: false, error: null }
+    }
     case 'failed':
       return {
         ...state,

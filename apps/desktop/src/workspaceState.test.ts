@@ -500,13 +500,76 @@ describe('workspace state', () => {
         candidate: { ...blueprintCandidate, status: 'accepted', accepted_at: '2026-08-10T00:02:00Z' },
       }
 
-      const applied = workspaceReducer(generated, { type: 'blueprintApplied', result })
+      const applied = workspaceReducer(generated, { type: 'blueprintApplied', projectId: 'project-1', result })
 
       expect(applied.appliedBlueprint?.id).toBe('blueprint-1')
       expect(applied.appliedBlueprint?.revision).toBe(1)
       expect(applied.pendingBlueprint).toBeNull()
       expect(applied.blueprintBusy).toBe(false)
       expect(applied.draftText).toBe('作者正文')
+    })
+
+    it('ignores a late accept response from another project', () => {
+      // 项目 A（project-1）的 accept 已发出；响应到达前用户已切到项目 B。
+      // A 的 applied 响应不得改变 B 的 appliedBlueprint，也不得清掉 B 的
+      // 待预览候选。
+      const projectB: Project = { ...project, id: 'project-2' }
+      const onProjectB = workspaceReducer(initialWorkspaceState, {
+        type: 'projectSelected',
+        project: projectB,
+      })
+      const withPendingB = workspaceReducer(onProjectB, {
+        type: 'blueprintGenerated',
+        candidate: { ...blueprintCandidate, id: 'blueprint-candidate-B', project_id: 'project-2' },
+      })
+      const aResult: BlueprintAcceptResult = {
+        blueprint: { ...blueprint, id: 'blueprint-A', project_id: 'project-1' },
+        candidate: { ...blueprintCandidate, status: 'accepted', accepted_at: '2026-08-10T00:02:00Z' },
+      }
+
+      const afterLate = workspaceReducer(withPendingB, {
+        type: 'blueprintApplied',
+        projectId: 'project-1',
+        result: aResult,
+      })
+
+      expect(afterLate.appliedBlueprint).toBeNull()
+      expect(afterLate.pendingBlueprint?.id).toBe('blueprint-candidate-B')
+      expect(afterLate.blueprintBusy).toBe(false)
+    })
+
+    it('applies a blueprint when the accept response matches the active project', () => {
+      const result: BlueprintAcceptResult = {
+        blueprint,
+        candidate: { ...blueprintCandidate, status: 'accepted', accepted_at: '2026-08-10T00:02:00Z' },
+      }
+
+      const applied = workspaceReducer(openProject(), {
+        type: 'blueprintApplied',
+        projectId: 'project-1',
+        result,
+      })
+
+      expect(applied.appliedBlueprint?.id).toBe('blueprint-1')
+      expect(applied.pendingBlueprint).toBeNull()
+      expect(applied.blueprintBusy).toBe(false)
+    })
+
+    it('ignores a late blueprintLoaded response from another project', () => {
+      const projectB: Project = { ...project, id: 'project-2' }
+      const onProjectB = workspaceReducer(initialWorkspaceState, {
+        type: 'projectSelected',
+        project: projectB,
+      })
+
+      const afterLate = workspaceReducer(onProjectB, {
+        type: 'blueprintLoaded',
+        projectId: 'project-1',
+        blueprint,
+      })
+
+      expect(afterLate.appliedBlueprint).toBeNull()
+      expect(afterLate.blueprintBusy).toBe(false)
     })
 
     it('discard clears only the pending blueprint', () => {
@@ -526,11 +589,12 @@ describe('workspace state', () => {
     it('blueprintLoaded(null) clears the applied blueprint', () => {
       const applied = workspaceReducer(openProject(), {
         type: 'blueprintApplied',
+        projectId: 'project-1',
         result: { blueprint, candidate: blueprintCandidate },
       })
       expect(applied.appliedBlueprint).not.toBeNull()
 
-      const reloaded = workspaceReducer(applied, { type: 'blueprintLoaded', blueprint: null })
+      const reloaded = workspaceReducer(applied, { type: 'blueprintLoaded', projectId: 'project-1', blueprint: null })
 
       expect(reloaded.appliedBlueprint).toBeNull()
       expect(reloaded.blueprintBusy).toBe(false)
@@ -545,6 +609,7 @@ describe('workspace state', () => {
       // blueprint, so all three fields can be asserted in one pass.
       const withBlueprint = workspaceReducer(withCandidate, {
         type: 'blueprintLoaded',
+        projectId: 'project-1',
         blueprint,
       })
       const busy = workspaceReducer(withBlueprint, { type: 'blueprintApplyStarted' })

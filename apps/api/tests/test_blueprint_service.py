@@ -333,3 +333,164 @@ def test_model_configuration_error_propagates_with_zero_writes(repository):
     counts = table_counts(repository)
     assert counts["blueprint_candidates"] == 0
     assert counts["blueprints"] == 0
+
+
+def test_concurrent_double_accept_single_winner_and_revision_once(repository):
+    from threading import Barrier, Thread
+
+    from novel_workbench.service import (
+        BlueprintAcceptResult,
+        StaleBlueprintCandidateError,
+    )
+
+    project = make_project(repository)
+    service = make_service(repository)
+    candidate = service.generate_blueprint_candidate(
+        project.id, source_text=SAMPLE_OUTLINE, source_format="markdown"
+    )
+
+    barrier = Barrier(2)
+    results = []
+    errors = []
+
+    def worker() -> None:
+        try:
+            barrier.wait()
+            results.append(service.accept_blueprint_candidate(candidate.id))
+        except Exception as error:  # noqa: BLE001 - the loser path is expected
+            errors.append(error)
+
+    threads = [Thread(target=worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    # Exactly one caller wins the pending->accepted flip; the other must fail
+    # with the existing conflict semantics instead of double-bumping revision.
+    accepted = [
+        result for result in results if isinstance(result, BlueprintAcceptResult)
+    ]
+    assert len(accepted) == 1
+    conflicts = [
+        error
+        for error in errors
+        if isinstance(error, StaleBlueprintCandidateError)
+    ]
+    assert len(conflicts) == 1
+    assert conflicts[0].status == "accepted"
+
+    blueprint = service.get_applied_blueprint(project.id)
+    assert blueprint is not None
+    assert blueprint.revision == 1
+    assert repository.get_blueprint_candidate(candidate.id).status == "accepted"
+
+
+def test_concurrent_accept_and_reject_first_import_never_pollutes(repository):
+    from threading import Barrier, Thread
+
+    project = make_project(repository)
+    service = make_service(repository)
+    candidate = service.generate_blueprint_candidate(
+        project.id, source_text=SAMPLE_OUTLINE, source_format="markdown"
+    )
+
+    barrier = Barrier(2)
+    accepted_ok = []
+    rejected_ok = []
+    errors = []
+
+    def accept_worker() -> None:
+        try:
+            barrier.wait()
+            service.accept_blueprint_candidate(candidate.id)
+            accepted_ok.append(True)
+        except Exception as error:  # noqa: BLE001 - loser path is expected
+            errors.append(error)
+
+    def reject_worker() -> None:
+        try:
+            barrier.wait()
+            service.reject_blueprint_candidate(candidate.id)
+            rejected_ok.append(True)
+        except Exception as error:  # noqa: BLE001 - loser path is expected
+            errors.append(error)
+
+    threads = [Thread(target=accept_worker), Thread(target=reject_worker)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    # Exactly one of the two flips the pending state.
+    assert len(accepted_ok) + len(rejected_ok) == 1
+    final_candidate = repository.get_blueprint_candidate(candidate.id)
+    blueprint = service.get_applied_blueprint(project.id)
+
+    if accepted_ok:
+        # accept 赢：正式蓝图存在且指向 accepted 候选。
+        assert blueprint is not None
+        assert blueprint.candidate_id == candidate.id
+        assert final_candidate.status == "accepted"
+    else:
+        # reject 赢：不留任何正式蓝图，候选被拒绝。
+        assert final_candidate.status == "rejected"
+        assert blueprint is None
+
+
+def test_concurrent_accept_and_reject_keeps_applied_blueprint_accepted(repository):
+    from threading import Barrier, Thread
+
+    project = make_project(repository)
+    service = make_service(repository)
+
+    # 先正式应用 v1（candidate first）。
+    first = service.generate_blueprint_candidate(
+        project.id, source_text=SAMPLE_OUTLINE, source_format="markdown"
+    )
+    service.accept_blueprint_candidate(first.id)
+    assert service.get_applied_blueprint(project.id).revision == 1
+
+    # 第二个候选上 accept 与 reject 竞争。
+    second = service.generate_blueprint_candidate(
+        project.id, source_text=SAMPLE_OUTLINE, source_format="markdown"
+    )
+    barrier = Barrier(2)
+    accepted_ok = []
+    rejected_ok = []
+
+    def accept_worker() -> None:
+        try:
+            barrier.wait()
+            service.accept_blueprint_candidate(second.id)
+            accepted_ok.append(True)
+        except Exception:  # noqa: BLE001 - loser path is expected
+            pass
+
+    def reject_worker() -> None:
+        try:
+            barrier.wait()
+            service.reject_blueprint_candidate(second.id)
+            rejected_ok.append(True)
+        except Exception:  # noqa: BLE001 - loser path is expected
+            pass
+
+    threads = [Thread(target=accept_worker), Thread(target=reject_worker)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    blueprint = service.get_applied_blueprint(project.id)
+    assert blueprint is not None
+    source = repository.get_blueprint_candidate(blueprint.candidate_id)
+    # 无论 accept 还是 reject 赢得竞争，正式蓝图绝不指向 rejected 候选。
+    assert source.status == "accepted"
+    if accepted_ok:
+        assert blueprint.candidate_id == second.id
+        assert blueprint.revision == 2
+        assert repository.get_blueprint_candidate(second.id).status == "accepted"
+    else:
+        assert blueprint.candidate_id == first.id
+        assert blueprint.revision == 1
+        assert repository.get_blueprint_candidate(second.id).status == "rejected"

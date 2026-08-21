@@ -506,9 +506,16 @@ class NovelRepository:
         return _blueprint_candidate_from_row(row)
 
     def reject_blueprint_candidate(self, candidate_id: str) -> BlueprintCandidate:
+        """Mark a pending blueprint candidate as rejected.
+
+        Runs in an IMMEDIATE write transaction and flips the status through a
+        conditional ``WHERE status = 'pending'`` update, so a concurrent
+        accept/reject serializes: only one caller wins the pending state and
+        the loser raises :class:`StaleBlueprintCandidateError` (409 upstream).
+        """
         from .service import StaleBlueprintCandidateError
 
-        with self.database.transaction() as connection:
+        with self.database.transaction(immediate=True) as connection:
             row = connection.execute(
                 "SELECT * FROM blueprint_candidates WHERE id = ?", (candidate_id,)
             ).fetchone()
@@ -519,26 +526,42 @@ class NovelRepository:
             candidate = _blueprint_candidate_from_row(row)
             if candidate.status != "pending":
                 raise StaleBlueprintCandidateError(candidate.id, candidate.status)
-            connection.execute(
-                "UPDATE blueprint_candidates SET status = 'rejected' WHERE id = ?",
-                (candidate_id,),
+            updated = connection.execute(
+                """
+                UPDATE blueprint_candidates SET status = 'rejected'
+                WHERE id = ? AND status = 'pending'
+                """,
+                (candidate.id,),
             )
+            if updated.rowcount == 0:  # pragma: no cover - defensive
+                current = connection.execute(
+                    "SELECT status FROM blueprint_candidates WHERE id = ?",
+                    (candidate.id,),
+                ).fetchone()
+                if current is None:
+                    raise RepositoryNotFoundError(
+                        f"blueprint candidate {candidate_id} was not found"
+                    )
+                raise StaleBlueprintCandidateError(candidate.id, current["status"])
         return self.get_blueprint_candidate(candidate_id)
 
     def accept_blueprint_candidate(self, candidate_id: str) -> BlueprintAcceptResult:
         """Apply a pending blueprint candidate as the project's blueprint.
 
-        Runs as a single transaction: the candidate must exist and be pending,
-        the blueprint row is upserted on ``UNIQUE(project_id)`` so a second
-        application bumps ``revision`` instead of failing, the candidate is
-        marked accepted, and the project's ``updated_at`` is touched. Accepting
-        a blueprint never creates or mutates chapters.
+        Runs as a single IMMEDIATE write transaction so concurrent accept and
+        reject calls serialize instead of racing. Arbitration happens through
+        a conditional ``WHERE status = 'pending'`` update: exactly one caller
+        wins the pending→accepted flip, and only that caller may upsert the
+        blueprint row and bump ``revision``. Losers observe the final status
+        and raise :class:`StaleBlueprintCandidateError` (409 upstream), so a
+        formal blueprint can never end up pointing at a rejected candidate.
+        Accepting a blueprint never creates or mutates chapters.
         """
         from .service import StaleBlueprintCandidateError
 
         blueprint_id = str(uuid4())
         now = _now()
-        with self.database.transaction() as connection:
+        with self.database.transaction(immediate=True) as connection:
             row = connection.execute(
                 "SELECT * FROM blueprint_candidates WHERE id = ?", (candidate_id,)
             ).fetchone()
@@ -549,6 +572,23 @@ class NovelRepository:
             candidate = _blueprint_candidate_from_row(row)
             if candidate.status != "pending":
                 raise StaleBlueprintCandidateError(candidate.id, candidate.status)
+            updated = connection.execute(
+                """
+                UPDATE blueprint_candidates SET status = 'accepted', accepted_at = ?
+                WHERE id = ? AND status = 'pending'
+                """,
+                (now, candidate.id),
+            )
+            if updated.rowcount == 0:
+                current = connection.execute(
+                    "SELECT status FROM blueprint_candidates WHERE id = ?",
+                    (candidate.id,),
+                ).fetchone()
+                if current is None:
+                    raise RepositoryNotFoundError(
+                        f"blueprint candidate {candidate_id} was not found"
+                    )
+                raise StaleBlueprintCandidateError(candidate.id, current["status"])
             connection.execute(
                 """
                 INSERT INTO blueprints
@@ -586,10 +626,6 @@ class NovelRepository:
                     now,
                     now,
                 ),
-            )
-            connection.execute(
-                "UPDATE blueprint_candidates SET status = 'accepted', accepted_at = ? WHERE id = ?",
-                (now, candidate.id),
             )
             connection.execute(
                 "UPDATE projects SET updated_at = ? WHERE id = ?",
