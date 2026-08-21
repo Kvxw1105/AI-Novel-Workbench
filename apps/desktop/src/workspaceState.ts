@@ -10,6 +10,7 @@ import type {
 export type WorkspaceState = {
   projects: Project[]
   activeProject: Project | null
+  activeChapterId: string | null
   draftText: string
   dirty: boolean
   loading: boolean
@@ -27,6 +28,8 @@ export type WorkspaceAction =
   | { type: 'projectsLoaded'; projects: Project[] }
   | { type: 'projectSelected'; project: Project; stateSnapshot?: NarrativeStateSnapshot | null }
   | { type: 'projectCreated'; project: Project }
+  | { type: 'chapterSelected'; chapterId: string }
+  | { type: 'chapterCreated'; chapter: Chapter }
   | { type: 'draftChanged'; text: string }
   | { type: 'saveStarted' }
   | { type: 'chapterSaved'; chapter: Chapter; savedText?: string }
@@ -42,6 +45,7 @@ export type WorkspaceAction =
 export const initialWorkspaceState: WorkspaceState = {
   projects: [],
   activeProject: null,
+  activeChapterId: null,
   draftText: '',
   dirty: false,
   loading: false,
@@ -52,6 +56,39 @@ export const initialWorkspaceState: WorkspaceState = {
   lastStateSnapshot: null,
   error: null,
 }
+
+
+/** Shared save guard used by chapter switching and next-chapter creation:
+ *  when the current draft is dirty it is flushed first; a failed save
+ *  returns null so the caller can abort without losing the draft. */
+export async function flushDirtyDraft(
+  dirty: boolean,
+  save: () => Promise<Chapter | null>,
+): Promise<Chapter | null> {
+  if (!dirty) return null
+  return save()
+}
+
+
+/** Create the next chapter only after the current draft is flushed. A save
+ *  failure (network, stale revision, ...) aborts before the API call and
+ *  before any chapterCreated dispatch, so the current chapter keeps its
+ *  unsaved draft and the active chapter never changes. */
+export async function createNextChapterFlow(
+  projectId: string,
+  dirty: boolean,
+  save: () => Promise<Chapter | null>,
+  create: (projectId: string) => Promise<Chapter>,
+  dispatch: (action: WorkspaceAction) => void,
+): Promise<Chapter | null> {
+  dispatch({ type: 'errorCleared' })
+  const flushed = await flushDirtyDraft(dirty, save)
+  if (dirty && !flushed) return null
+  const created = await create(projectId)
+  dispatch({ type: 'chapterCreated', chapter: created })
+  return created
+}
+
 
 
 function withChapter(project: Project, chapter: Chapter): Project {
@@ -88,6 +125,7 @@ export function workspaceReducer(
         ...state,
         projects: replaceProject(state.projects, action.project),
         activeProject: action.project,
+        activeChapterId: chapter?.id ?? null,
         draftText: chapter?.canon_text ?? '',
         dirty: false,
         loading: false,
@@ -98,11 +136,62 @@ export function workspaceReducer(
         error: null,
       }
     }
+    case 'chapterSelected': {
+      if (!state.activeProject) return state
+      const chapter = state.activeProject.chapters.find(
+        item => item.id === action.chapterId,
+      )
+      if (!chapter) return state
+      return {
+        ...state,
+        activeChapterId: chapter.id,
+        draftText: chapter.canon_text,
+        dirty: false,
+        pendingCandidate: null,
+        error: null,
+      }
+    }
+    case 'chapterCreated': {
+      if (!state.activeProject) return state
+      const alreadyIncluded = state.activeProject.chapters.some(
+        item => item.id === action.chapter.id,
+      )
+      const project: Project = {
+        ...state.activeProject,
+        chapters: alreadyIncluded
+          ? state.activeProject.chapters.map(item =>
+              item.id === action.chapter.id ? action.chapter : item,
+            )
+          : [...state.activeProject.chapters, action.chapter],
+      }
+      return {
+        ...state,
+        projects: replaceProject(state.projects, project),
+        activeProject: project,
+        activeChapterId: action.chapter.id,
+        draftText: action.chapter.canon_text,
+        dirty: false,
+        pendingCandidate: null,
+        error: null,
+      }
+    }
     case 'draftChanged':
       return { ...state, draftText: action.text, dirty: true }
     case 'saveStarted':
       return { ...state, saving: true, error: null }
     case 'chapterSaved': {
+      const isActiveChapter = action.chapter.id === state.activeChapterId
+      // A save that completed for a chapter the user has since left must not
+      // overwrite the currently edited draft/revision.
+      if (!isActiveChapter) {
+        const libraryProject = state.projects
+          .map(project =>
+            project.id === state.activeProject?.id
+              ? withChapter(project, action.chapter)
+              : project,
+          )
+        return { ...state, projects: libraryProject, saving: false, error: null }
+      }
       if (!state.activeProject) return { ...state, saving: false }
       const project = withChapter(state.activeProject, action.chapter)
       const savedText = action.savedText ?? action.chapter.canon_text
@@ -119,17 +208,34 @@ export function workspaceReducer(
     }
     case 'candidateGenerationStarted':
       return { ...state, generating: true, error: null }
-    case 'candidateGenerated':
+    case 'candidateGenerated': {
+      // A candidate arriving for a chapter the user has since left is not
+      // shown against the new chapter.
+      if (action.candidate.chapter_id !== state.activeChapterId) {
+        return { ...state, generating: false, error: null }
+      }
       return {
         ...state,
         pendingCandidate: action.candidate,
         generating: false,
         error: null,
       }
+    }
     case 'candidateAcceptanceStarted':
       return { ...state, accepting: true, error: null }
     case 'candidateAccepted': {
-      if (!state.activeProject) return { ...state, accepting: false }
+      // An acceptance result for a chapter the user is no longer viewing is
+      // applied to the library only, never to the current draft.
+      const isActiveChapter = action.result.chapter.id === state.activeChapterId
+      if (!isActiveChapter || !state.activeProject) {
+        const libraryProject = state.projects
+          .map(project =>
+            project.id === state.activeProject?.id
+              ? withChapter(project, action.result.chapter)
+              : project,
+          )
+        return { ...state, projects: libraryProject, accepting: false, error: null }
+      }
       const project = withChapter(state.activeProject, action.result.chapter)
       return {
         ...state,

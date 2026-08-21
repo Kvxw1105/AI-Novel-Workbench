@@ -77,10 +77,16 @@ class Database:
         return connection
 
     @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
+    def transaction(
+        self, *, immediate: bool = False
+    ) -> Iterator[sqlite3.Connection]:
         connection = self.connect()
         try:
-            connection.execute("BEGIN")
+            # IMMEDIATE takes the write lock up front, serializing writers
+            # instead of letting two transactions both read a MAX(...) and
+            # then collide on an insert. Used only where the write path needs
+            # it (e.g. computing the next per-project chapter number).
+            connection.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
             yield connection
             connection.commit()
         except Exception:

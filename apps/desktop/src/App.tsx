@@ -8,7 +8,12 @@ import {
 
 import { ApiError, apiClient } from './api/client'
 import type { Candidate, Chapter, Project, ProjectCreate } from './api/types'
-import { initialWorkspaceState, workspaceReducer } from './workspaceState'
+import {
+  createNextChapterFlow,
+  flushDirtyDraft,
+  initialWorkspaceState,
+  workspaceReducer,
+} from './workspaceState'
 import './App.css'
 
 
@@ -47,7 +52,9 @@ function App() {
   const [newBookOpen, setNewBookOpen] = useState(false)
   const [creating, setCreating] = useState(false)
   const [state, dispatch] = useReducer(workspaceReducer, initialWorkspaceState)
-  const chapter = state.activeProject?.chapters[0] ?? null
+  const chapter = state.activeProject?.chapters.find(
+    item => item.id === state.activeChapterId,
+  ) ?? state.activeProject?.chapters[0] ?? null
 
   const loadProjects = useCallback(async () => {
     dispatch({ type: 'loadStarted' })
@@ -111,7 +118,9 @@ function App() {
   }
 
   const saveDraft = useCallback(async (): Promise<Chapter | null> => {
-    const currentChapter = state.activeProject?.chapters[0]
+    const currentChapter = state.activeProject?.chapters.find(
+      item => item.id === state.activeChapterId,
+    )
     if (!currentChapter || !state.dirty) return currentChapter ?? null
     const savedText = state.draftText
     dispatch({ type: 'saveStarted' })
@@ -127,7 +136,7 @@ function App() {
       dispatch({ type: 'failed', message: messageFromError(error) })
       return null
     }
-  }, [state.activeProject, state.dirty, state.draftText])
+  }, [state.activeProject, state.activeChapterId, state.dirty, state.draftText])
 
   useEffect(() => {
     if (!state.dirty || !chapter) return
@@ -164,6 +173,31 @@ function App() {
       dispatch({ type: 'failed', message: messageFromError(error) })
     }
   }
+
+  const switchChapter = useCallback(async (chapterId: string) => {
+    // Flush any unsaved edits to the current chapter before leaving it, so
+    // chapter A's in-flight work never gets painted onto chapter B.
+    await flushDirtyDraft(state.dirty, saveDraft)
+    dispatch({ type: 'chapterSelected', chapterId })
+  }, [state.dirty, saveDraft])
+
+  const createNextChapter = useCallback(async () => {
+    const projectId = state.activeProject?.id
+    if (!projectId) return
+    dispatch({ type: 'errorCleared' })
+    try {
+      const created = await createNextChapterFlow(
+        projectId,
+        state.dirty,
+        saveDraft,
+        apiClient.createChapter,
+        dispatch,
+      )
+      if (created) playTile()
+    } catch (error) {
+      dispatch({ type: 'failed', message: messageFromError(error) })
+    }
+  }, [state.activeProject, state.dirty, saveDraft, playTile])
 
   const changeDraft = (text: string) => {
     if (state.pendingCandidate) dispatch({ type: 'candidateCleared' })
@@ -210,6 +244,8 @@ function App() {
         onGenerate={generateCandidate}
         onAccept={acceptCandidate}
         onDiscard={() => dispatch({ type: 'candidateCleared' })}
+        onSwitchChapter={(chapterId) => void switchChapter(chapterId)}
+        onCreateChapter={() => void createNextChapter()}
         onBack={() => setView('library')}
       />
     ) : null}
@@ -317,6 +353,8 @@ type WorkspaceProps = {
   onGenerate: () => void
   onAccept: () => void
   onDiscard: () => void
+  onSwitchChapter: (chapterId: string) => void
+  onCreateChapter: () => void
   onBack: () => void
 }
 
@@ -327,7 +365,7 @@ function Workspace(props: WorkspaceProps) {
   return <section className="workspace">
     <header className="workspace-header"><div className="workspace-title"><button className="icon-button" onClick={props.onBack} aria-label="返回作品库"><ArrowLeft size={17} /></button><Brand /><span className="divider" /><div><b>{props.project.title}</b><small>第 {props.chapter.number} 章 · {props.chapter.title}</small></div></div><div className="workspace-tools"><span className={`save-state ${props.dirty ? 'dirty' : ''}`}><i />{saveLabel}</span><ThemeMenu theme={props.theme} setTheme={props.setTheme} /><button className={`ghost-button ${props.sound ? 'active' : ''}`} onClick={() => props.setSound(!props.sound)}>{props.sound ? <Volume2 size={15} /> : <VolumeX size={15} />}玉牌轻碰</button><button className={`focus-button ${props.immersive ? 'active' : ''}`} onClick={() => props.setImmersive(!props.immersive)}><Focus size={16} />{props.immersive ? '退出沉浸' : '沉浸模式'}</button></div></header>
     <div className={`workspace-body ${props.leftOpen ? '' : 'left-closed'} ${props.rightOpen ? '' : 'right-closed'}`}>
-      <aside className="left-sidebar"><div className="sidebar-top"><button className="icon-button" onClick={() => props.setLeftOpen(false)}><Menu size={17} /></button><button className="add-chapter"><Plus size={15} />新章节</button></div><nav><p>创作</p><button className="active"><PenLine size={16} />正文写作<span>{props.chapter.number}</span></button><button><BookOpen size={16} />卷章大纲</button><p>故事</p><button><Users size={16} />人物档案</button><button><Network size={16} />关系场</button><button><Library size={16} />世界设定</button><p>智能</p><button><WandSparkles size={16} />AI 导演<i /></button><button><FileText size={16} />Prompt 资产</button></nav><div className="chapter-list"><div><span>章节</span><ChevronDown size={14} /></div>{props.project.chapters.map(item => <button className={item.id === props.chapter.id ? 'active' : ''} key={item.id}><span>{item.number} {item.title}</span>{item.id === props.chapter.id && <CircleCheck size={13} />}</button>)}</div></aside>
+      <aside className="left-sidebar"><div className="sidebar-top"><button className="icon-button" onClick={() => props.setLeftOpen(false)}><Menu size={17} /></button><button className="add-chapter" onClick={props.onCreateChapter}><Plus size={15} />新章节</button></div><nav><p>创作</p><button className="active"><PenLine size={16} />正文写作<span>{props.chapter.number}</span></button><button><BookOpen size={16} />卷章大纲</button><p>故事</p><button><Users size={16} />人物档案</button><button><Network size={16} />关系场</button><button><Library size={16} />世界设定</button><p>智能</p><button><WandSparkles size={16} />AI 导演<i /></button><button><FileText size={16} />Prompt 资产</button></nav><div className="chapter-list"><div><span>章节</span><ChevronDown size={14} /></div>{props.project.chapters.map(item => <button className={item.id === props.chapter.id ? 'active' : ''} key={item.id} onClick={() => props.onSwitchChapter(item.id)}><span>{item.number} {item.title}</span>{item.id === props.chapter.id && <CircleCheck size={13} />}</button>)}</div></aside>
       {!props.leftOpen && <button className="rail-toggle left" onClick={() => props.setLeftOpen(true)} aria-label="展开左栏"><Menu size={16} /></button>}
       <article className="manuscript-area"><div className="paper"><div className="chapter-kicker">{props.project.genre || '未定类型'} · CANON</div><input className="chapter-title" value={`第${props.chapter.number}章　${props.chapter.title}`} readOnly aria-label="章节标题" /><div className="chapter-rule"><span /><i>{props.chapter.number}</i><span /></div><textarea value={props.draftText} onChange={event => props.onDraftChange(event.target.value)} spellCheck={false} aria-label="正文编辑器" placeholder="从这里写下第一句话……" /><div className="paper-footer"><span>{props.draftText.replace(/\s/g, '').length} 字</span><span>SQLite revision {props.chapter.revision}</span></div></div>{props.generating && <div className="stream-indicator"><span className="stream-orb" /><div><b>AI 正在生成候选</b><small>Canon 保持不变 · 正在读取当前章节上下文</small></div></div>}</article>
       {!props.rightOpen && <button className="rail-toggle right" onClick={() => props.setRightOpen(true)} aria-label="展开右栏"><Bot size={16} /></button>}

@@ -101,6 +101,17 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
             raise _not_found("narrative_state", project_id)
         return asdict(snapshot)
 
+    @app.post(
+        "/api/projects/{project_id}/chapters",
+        status_code=status.HTTP_201_CREATED,
+    )
+    def create_chapter(project_id: str) -> dict[str, Any]:
+        try:
+            chapter = repository.create_chapter(project_id)
+        except RepositoryNotFoundError:
+            raise _not_found("project", project_id) from None
+        return asdict(chapter)
+
     @app.patch("/api/chapters/{chapter_id}")
     def update_chapter(chapter_id: str, payload: ChapterUpdate) -> dict[str, Any]:
         try:

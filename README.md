@@ -31,6 +31,7 @@
 - 可替换 Model Adapter 生成独立 Candidate，不直接修改 Canon
 - 显式 Accept 原子写入 Canon、Commit、回滚文本与 Narrative State
 - FastAPI 重启后仍能恢复项目、正文 revision 与最新状态快照
+- 章节支持：每个项目可按内部递增的章节号持续创建下一章（`POST /api/projects/{id}/chapters`），可在章节间切换；保存、Candidate 生成与接受均绑定当前章节，切换不会把上一章的未完成或延迟保存写入新章节
 - 保留四套主题、克制沉浸模式和“玉牌轻碰”合成反馈音
 
 ## 文档

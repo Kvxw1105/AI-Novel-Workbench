@@ -144,6 +144,48 @@ class NovelRepository:
             if (project := self.get_project(row["id"])) is not None
         )
 
+    def create_chapter(
+        self,
+        project_id: str,
+        *,
+        title: str = "未命名章节",
+    ) -> Chapter:
+        """Create a new chapter for a project with the next in-project number.
+
+        The next ``number`` is computed inside the same transaction as the
+        insert, and the write path runs with a SQLite IMMEDIATE transaction so
+        concurrent creations serialize instead of both picking the same
+        ``MAX(number) + 1`` and colliding on ``UNIQUE(project_id, number)``.
+        Raises :class:`RepositoryNotFoundError` when the project does not
+        exist.
+        """
+        chapter_id = str(uuid4())
+        now = _now()
+        with self.database.transaction(immediate=True) as connection:
+            project_row = connection.execute(
+                "SELECT id FROM projects WHERE id = ?", (project_id,)
+            ).fetchone()
+            if project_row is None:
+                raise RepositoryNotFoundError(f"project {project_id} was not found")
+            next_row = connection.execute(
+                "SELECT COALESCE(MAX(number), 0) + 1 AS next_number FROM chapters WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()
+            next_number = next_row["next_number"]
+            connection.execute(
+                """
+                INSERT INTO chapters
+                    (id, project_id, number, title, canon_text, revision, created_at, updated_at)
+                VALUES (?, ?, ?, ?, '', 0, ?, ?)
+                """,
+                (chapter_id, project_id, next_number, title, now, now),
+            )
+            connection.execute(
+                "UPDATE projects SET updated_at = ? WHERE id = ?",
+                (now, project_id),
+            )
+        return self.get_chapter(chapter_id)
+
     def get_chapter(self, chapter_id: str) -> Chapter:
         with self.database.connect() as connection:
             row = connection.execute(
