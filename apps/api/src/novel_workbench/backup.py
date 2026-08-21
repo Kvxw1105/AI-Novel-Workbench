@@ -5,9 +5,11 @@ Format v1 is a ZIP with exactly two root members:
 * ``manifest.json`` — provenance: format name, schema version, export time,
   source project id/title.
 * ``project.json`` — the project's current data: project metadata, chapters
-  (ordered by number), commits, narrative state snapshots, and the applied
-  blueprint when present. No ids, no candidates, no environment/config
-  material ever enters the archive.
+  (ordered by number), commits, narrative state snapshots, the applied
+  blueprint when present, and the single applied narrative state when present
+  (with its version and canonical fingerprint). No ids, no candidates (text or
+  state), no quality metrics, no environment/config material ever enters the
+  archive.
 
 Import always creates a brand-new project (fresh UUIDs) — it never overwrites
 or updates existing rows — and performs the whole validation pass *before* any
@@ -136,6 +138,7 @@ def _build_payload(
     commit_rows: list[Any],
     snapshot_rows: list[Any],
     blueprint_row: Any,
+    applied_state_row: Any = None,
 ) -> dict[str, Any]:
     blueprint = None
     if blueprint_row is not None:
@@ -149,6 +152,38 @@ def _build_payload(
             "source_format": blueprint_row["source_format"],
             "created_at": blueprint_row["created_at"],
             "updated_at": blueprint_row["updated_at"],
+        }
+    # Chapter id -> number, used below to re-key the applied state's canonical
+    # fingerprint by chapter *number* (ids are foreign to a backup).
+    chapter_number_by_id = {
+        row["id"]: row["number"] for row in chapter_rows
+    }
+    applied_state = None
+    if applied_state_row is not None:
+        # The fingerprint is ordered (chapter_id, revision) pairs over every
+        # Canon chapter up to the source chapter. Re-key each id to its
+        # chapter number so an import (fresh chapter ids) can remap them back.
+        fingerprint = applied_state_row["canon_fingerprint_json"]
+        fingerprint_pairs = None
+        if fingerprint is not None:
+            fingerprint_pairs = []
+            for chapter_id, revision in json.loads(fingerprint):
+                number = chapter_number_by_id.get(chapter_id)
+                if number is None:
+                    continue
+                fingerprint_pairs.append([number, revision])
+        applied_state = {
+            "version": applied_state_row["version"],
+            "state": json.loads(applied_state_row["state_json"]),
+            "source_chapter_number": chapter_number_by_id.get(
+                applied_state_row["source_chapter_id"]
+            ),
+            "source_chapter_revision": applied_state_row["source_chapter_revision"],
+            # The source commit is re-keyed by its (chapter_number, revision)
+            # pair below so an import points at the freshly created commit.
+            "canon_fingerprint": fingerprint_pairs,
+            "created_at": applied_state_row["created_at"],
+            "updated_at": applied_state_row["updated_at"],
         }
     return {
         "schema_version": SCHEMA_VERSION,
@@ -192,6 +227,10 @@ def _build_payload(
             for row in snapshot_rows
         ],
         "blueprint": blueprint,
+        # The single applied narrative state when present. This is the formal
+        # narrative asset: it is exported (with its version and fingerprint),
+        # while *candidate* rows (text or state) are never exported.
+        "applied_state": applied_state,
     }
 
 
@@ -360,6 +399,62 @@ def _validate_blueprint(blueprint: Any) -> None:
     _check_str(blueprint.get("updated_at"), "blueprint.updated_at", 0, 1000)
 
 
+def _validate_applied_state(
+    applied_state: Any, chapter_revisions: dict[int, int]
+) -> None:
+    """Validate the single applied narrative state (when present).
+
+    The applied state is a *formal* narrative asset (exported, imported,
+    remapped to fresh row ids); it is not a candidate, so it is allowed here
+    while candidate rows never enter the archive. Its canonical fingerprint
+    re-keys chapter ids as chapter numbers; when present it must only refer to
+    chapters that exist in this backup.
+    """
+    if applied_state is None:
+        return
+    if not isinstance(applied_state, dict):
+        _raise_payload("applied_state 必须是对象或 null。")
+    _check_int(applied_state.get("version"), "applied_state.version", 0, 1_000_000_000)
+    if not isinstance(applied_state.get("state"), dict):
+        _raise_payload("applied_state.state 必须是对象。")
+    number = applied_state.get("source_chapter_number")
+    _check_int(number, "applied_state.source_chapter_number", 1, 1_000_000_000)
+    if number not in chapter_revisions:
+        _raise_payload("applied_state.source_chapter_number 引用了不存在的章节。")
+    _check_int(
+        applied_state.get("source_chapter_revision"),
+        "applied_state.source_chapter_revision",
+        1,
+        chapter_revisions[number],
+    )
+    fingerprint = applied_state.get("canon_fingerprint")
+    if fingerprint is not None:
+        if not isinstance(fingerprint, list):
+            _raise_payload("applied_state.canon_fingerprint 必须是数组或 null。")
+        if len(fingerprint) > MAX_CHAPTERS:
+            _raise_payload(
+                f"applied_state.canon_fingerprint 超过上限 {MAX_CHAPTERS} 项。"
+            )
+        seen: set[tuple[int, int]] = set()
+        for index, pair in enumerate(fingerprint):
+            prefix = f"applied_state.canon_fingerprint[{index}]"
+            if not isinstance(pair, list) or len(pair) != 2:
+                _raise_payload(f"{prefix} 必须是 [章节编号, 修订版本] 数组。")
+            chapter_number, revision = pair
+            _check_int(chapter_number, f"{prefix}[0]", 1, 1_000_000_000)
+            if chapter_number not in chapter_revisions:
+                _raise_payload(f"{prefix} 引用了不存在的章节。")
+            _check_int(
+                revision, f"{prefix}[1]", 0, chapter_revisions[chapter_number]
+            )
+            pair_key = (chapter_number, revision)
+            if pair_key in seen:
+                _raise_payload(f"{prefix} 与前面的指纹项重复。")
+            seen.add(pair_key)
+    _check_str(applied_state.get("created_at"), "applied_state.created_at", 0, 1000)
+    _check_str(applied_state.get("updated_at"), "applied_state.updated_at", 0, 1000)
+
+
 def _validate_payload(payload: Any) -> None:
     if not isinstance(payload, dict):
         _raise_payload("project.json 结构无效。")
@@ -383,6 +478,7 @@ def _validate_payload(payload: Any) -> None:
     _validate_commits(payload.get("commits"), chapter_revisions)
     _validate_narrative_state(payload.get("narrative_state"), chapter_revisions)
     _validate_blueprint(payload.get("blueprint"))
+    _validate_applied_state(payload.get("applied_state"), chapter_revisions)
 
 
 def _read_member_bounded(archive: zipfile.ZipFile, name: str, limit: int) -> bytes:
@@ -499,8 +595,10 @@ class BackupService:
 
         Every read runs inside a single Database.transaction() so the export
         is a consistent snapshot (safe on WAL databases). Candidates are never
-        exported in any status — only their accepted outcomes (commits and
-        state snapshots) are.
+        exported in any status — only their accepted outcomes (commits, state
+        snapshots and the applied narrative state) are. Restored projects can
+        therefore continue generating: the applied state carries its fingerprint
+        (re-keyed to chapter numbers) so it stays fresh after an import.
         """
         with self.database.transaction() as connection:
             project_row = connection.execute(
@@ -536,9 +634,18 @@ class BackupService:
             blueprint_row = connection.execute(
                 "SELECT * FROM blueprints WHERE project_id = ?", (project_id,)
             ).fetchone()
+            applied_state_row = connection.execute(
+                "SELECT * FROM applied_states WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()
         manifest = _build_manifest(project_row)
         payload = _build_payload(
-            project_row, chapter_rows, commit_rows, snapshot_rows, blueprint_row
+            project_row,
+            chapter_rows,
+            commit_rows,
+            snapshot_rows,
+            blueprint_row,
+            applied_state_row,
         )
         return _zip_bytes(manifest, payload)
 
@@ -589,6 +696,7 @@ class BackupService:
                         chapter["updated_at"],
                     ),
                 )
+            commit_ids: dict[tuple[int, int], str] = {}
             for commit in payload["commits"]:
                 chapter_id = chapter_ids[commit["chapter_number"]]
                 # commits.candidate_id is a NOT NULL UNIQUE FK to candidates
@@ -613,6 +721,10 @@ class BackupService:
                         commit["created_at"],
                     ),
                 )
+                commit_id = str(uuid4())
+                commit_ids[(commit["chapter_number"], commit["chapter_revision"])] = (
+                    commit_id
+                )
                 connection.execute(
                     """
                     INSERT INTO commits
@@ -621,7 +733,7 @@ class BackupService:
                     VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        str(uuid4()),
+                        commit_id,
                         chapter_id,
                         placeholder_id,
                         commit["chapter_revision"],
@@ -673,6 +785,71 @@ class BackupService:
                         blueprint["updated_at"],
                     ),
                 )
+            if payload.get("applied_state") is not None:
+                applied = payload["applied_state"]
+                source_chapter_id = chapter_ids[applied["source_chapter_number"]]
+                # The applied state's source_candidate_id is a NOT NULL FK to
+                # the candidate that produced it, but candidates are never
+                # exported — synthesize a fresh accepted placeholder for the
+                # source chapter (mirroring the commit placeholders above).
+                source_candidate_id = str(uuid4())
+                connection.execute(
+                    """
+                    INSERT INTO candidates
+                        (id, chapter_id, instruction, content, source_revision,
+                         status, created_at, accepted_at)
+                    VALUES (?, ?, '', ?, ?, 'accepted', ?, ?)
+                    """,
+                    (
+                        source_candidate_id,
+                        source_chapter_id,
+                        applied["source_chapter_revision"],
+                        applied["source_chapter_revision"] - 1,
+                        applied["created_at"],
+                        applied["created_at"],
+                    ),
+                )
+                # source_commit_id has no FK; re-point it at the freshly
+                # created commit for the same (chapter, revision) history when
+                # one exists in this backup.
+                source_commit_id = commit_ids.get(
+                    (
+                        applied["source_chapter_number"],
+                        applied["source_chapter_revision"],
+                    )
+                )
+                fingerprint = applied["canon_fingerprint"]
+                fingerprint_json = None
+                if fingerprint is not None:
+                    fingerprint_json = json.dumps(
+                        [
+                            [chapter_ids[pair[0]], pair[1]]
+                            for pair in fingerprint
+                        ],
+                        ensure_ascii=False,
+                    )
+                connection.execute(
+                    """
+                    INSERT INTO applied_states
+                        (id, project_id, version, state_json, source_candidate_id,
+                         source_chapter_id, source_chapter_revision, source_commit_id,
+                         created_at, updated_at, canon_fingerprint_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(uuid4()),
+                        project_id,
+                        applied["version"],
+                        json.dumps(applied["state"], ensure_ascii=False),
+                        source_candidate_id,
+                        source_chapter_id,
+                        applied["source_chapter_revision"],
+                        source_commit_id,
+                        applied["created_at"],
+                        applied["updated_at"],
+                        fingerprint_json,
+                    ),
+                )
         project = self._repository.get_project(project_id)
         if project is None:
             raise RuntimeError("imported project could not be loaded")
@@ -685,5 +862,6 @@ class BackupService:
                 "commits": len(payload["commits"]),
                 "narrative_state": len(payload["narrative_state"]),
                 "blueprint": payload["blueprint"] is not None,
+                "applied_state": payload.get("applied_state") is not None,
             },
         )

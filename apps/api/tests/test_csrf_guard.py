@@ -103,6 +103,28 @@ def test_mutating_endpoints_reject_foreign_origin_with_zero_writes(tmp_path: Pat
                 f"/api/projects/{project['id']}/blueprint-candidates",
                 {"json": {"source_text": "# 入侵\n第一章 雾", "source_format": "markdown"}},
             ),
+            # narrative-state writes (state continuity, branch A)
+            (
+                "POST",
+                f"/api/chapters/{chapter['id']}/state-candidates",
+                None,
+            ),
+            (
+                "POST",
+                f"/api/state-candidates/{candidate['id']}/accept",
+                None,
+            ),
+            (
+                "POST",
+                f"/api/state-candidates/{candidate['id']}/reject",
+                None,
+            ),
+            # backup import (delivery safety, branch C)
+            (
+                "POST",
+                "/api/backup/import",
+                None,
+            ),
         ]
         for method, path, payload in attacks:
             kwargs = dict(payload or {})
@@ -124,6 +146,19 @@ def test_mutating_endpoints_reject_foreign_origin_with_zero_writes(tmp_path: Pat
         assert chapters == 1
         assert candidates == 1
         assert blueprints == 0
+        with sqlite3.connect(database_path) as connection:
+            assert (
+                connection.execute(
+                    "SELECT COUNT(*) FROM state_candidates"
+                ).fetchone()[0]
+                == 0
+            )
+            assert (
+                connection.execute(
+                    "SELECT COUNT(*) FROM applied_states"
+                ).fetchone()[0]
+                == 0
+            )
         listed_canon = client.get(
             f"/api/projects/{project['id']}"
         ).json()["chapters"][0]["canon_text"]

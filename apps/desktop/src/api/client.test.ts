@@ -350,7 +350,97 @@ describe('local creation API client', () => {
     })
   })
 
-it('maps a transitively stale state candidate to a 409 ApiError', async () => {
+it('generates a narrative state candidate for a chapter', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(stateCandidate), { status: 201 }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    await expect(client.generateStateCandidate('chapter-1')).resolves.toEqual(stateCandidate)
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://127.0.0.1:8765/api/chapters/chapter-1/state-candidates',
+      expect.objectContaining({ method: 'POST' }),
+    )
+  })
+
+  it('lists the state candidates of a project', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify([stateCandidate]), { status: 200 }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    await expect(client.listStateCandidates('project-1')).resolves.toEqual([stateCandidate])
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://127.0.0.1:8765/api/projects/project-1/state-candidates',
+      expect.any(Object),
+    )
+  })
+
+  it('accepts a state candidate into the applied narrative state', async () => {
+    const accepted = {
+      applied_state: appliedState,
+      candidate: { ...stateCandidate, status: 'accepted', accepted_at: '2026-08-10T00:04:00Z' },
+    }
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(accepted), { status: 200 }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    await expect(client.acceptStateCandidate('state-candidate-1')).resolves.toEqual(accepted)
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://127.0.0.1:8765/api/state-candidates/state-candidate-1/accept',
+      expect.objectContaining({ method: 'POST' }),
+    )
+  })
+
+  it('rejects a state candidate without touching the applied state', async () => {
+    const rejected = { ...stateCandidate, status: 'rejected' }
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(rejected), { status: 200 }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    await expect(client.rejectStateCandidate('state-candidate-1')).resolves.toEqual(rejected)
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://127.0.0.1:8765/api/state-candidates/state-candidate-1/reject',
+      expect.objectContaining({ method: 'POST' }),
+    )
+  })
+
+  it('loads the applied narrative state of a project', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(appliedState), { status: 200 }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    await expect(client.getAppliedState('project-1')).resolves.toEqual(appliedState)
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://127.0.0.1:8765/api/projects/project-1/applied-state',
+      expect.any(Object),
+    )
+  })
+
+  it('maps a non-pending state candidate to a 409 ApiError', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({
+        detail: { code: 'state_candidate_not_pending', candidate_id: 'state-candidate-1', status: 'accepted' },
+      }), {
+        status: 409,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    const request = client.acceptStateCandidate('state-candidate-1')
+
+    await expect(request).rejects.toBeInstanceOf(ApiError)
+    await expect(request).rejects.toMatchObject({
+      status: 409,
+      detail: { code: 'state_candidate_not_pending' },
+    })
+  })
+
+  it('maps a transitively stale state candidate to a 409 ApiError', async () => {
     const fetcher = vi.fn().mockResolvedValue(
       new Response(JSON.stringify({
         detail: { code: 'state_candidate_stale', candidate_id: 'state-candidate-1' },

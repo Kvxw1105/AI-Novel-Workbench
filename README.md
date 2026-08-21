@@ -107,18 +107,18 @@ powershell -ExecutionPolicy Bypass -File scripts/stop-dev.ps1
 ### 数据安全：备份 / 导入与就绪诊断
 
 - `GET /api/readiness`：结构化就绪与诊断，包含存储与模型配置状态，不回显密钥。
-- `GET /api/backup/projects/{id}/export`：导出单个项目的备份包（zip），包含项目元数据、全部章节 Canon、蓝图与叙事状态快照；不含候选、密钥或日志。
-- `POST /api/backup/import`：导入备份包（multipart，字段名 `file`，文件名如 `backup.zip`）。导入永远创建为**新项目**，绝不覆盖或改写已有项目；校验失败零写入（不留半成品数据）。
+- `GET /api/backup/projects/{id}/export`：导出单个项目的备份包（zip），包含项目元数据、全部章节 Canon、蓝图、叙事状态快照与已应用叙事状态（含版本与规范指纹）；不含候选（正文候选与状态候选）、质量指标、密钥或日志。
+- `POST /api/backup/import`：导入备份包（multipart，字段名 `file`，文件名如 `backup.zip`）。导入永远创建为**新项目**，绝不覆盖或改写已有项目；校验失败零写入（不留半成品数据）；已应用叙事状态随导入迁移且指纹重映射到新章节 id，恢复后仍可继续生成并保持连续上下文。
 
 ### 自动 Smoke Run
 
-仓库内置一条真实运行的全链路冒烟测试：用真实子进程启动 API（独占临时 SQLite 数据库 + 空闲端口），再以真实 HTTP 走通「创建项目 → 蓝图解析与应用 → 多章生成/接受 → 重启恢复 → 导出 → 导入校验」全流程：
+仓库内置一条真实运行的全链路冒烟测试：用真实子进程启动 API（独占临时 SQLite 数据库 + 空闲端口），再以真实 HTTP 走通「创建项目 → 蓝图解析与应用 → 批量生成 2 候选并接受第 1 → 应用叙事状态 → 多章生成/接受（连续上下文注入）→ 重启恢复 → 导出 → 导入校验 → 新项目继续生成」全流程：
 
 ```bash
 apps/api/.venv/Scripts/python.exe -m pytest apps/api/tests/test_smoke_run.py -q
 ```
 
-测试覆盖：重启后 Canon / 章节编号 / 蓝图 revision / 叙事状态与重启前一致；导出包可被导入为新项目且逐章 Canon 一致、蓝图与字数状态一致；导入不触碰原项目；垃圾字节导入被拒绝且零写入。全程不 mock，使用默认 `deterministic-local` 适配器，无需任何密钥。
+测试覆盖：重启后 Canon / 章节编号 / 蓝图 revision / 叙事状态与重启前一致；第 2、3 章生成读取已应用叙事状态与正确前章摘要；导出包含已应用状态并可导入为新项目且逐章 Canon 一致、蓝图与状态一致；导入后新项目可继续生成且指纹重映射保证状态新鲜；导入不触碰原项目；垃圾字节导入被拒绝且零写入。全程不 mock，使用默认 `deterministic-local` 适配器，无需任何密钥。
 
 生产构建与静态检查：
 

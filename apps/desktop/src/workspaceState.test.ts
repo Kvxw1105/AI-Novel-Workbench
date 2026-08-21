@@ -1437,6 +1437,7 @@ describe('workspace state', () => {
           chapter_revision: 3, created_at: '2026-08-10T00:04:00Z',
           state: { chapter_revision: 3, word_count: 12, active_characters: [], introduced_facts: [] },
         },
+        state_candidate: null,
       }
 
       const accepted = workspaceReducer(selected, { type: 'candidateAccepted', result })
@@ -1470,6 +1471,7 @@ describe('workspace state', () => {
           chapter_revision: 3, created_at: '2026-08-10T00:02:00Z',
           state: { chapter_revision: 3, word_count: 18, active_characters: ['沈砚'], introduced_facts: ['广播再次响起'] },
         },
+        state_candidate: null,
       }
 
       const accepted = workspaceReducer(selected, { type: 'candidateAccepted', result })

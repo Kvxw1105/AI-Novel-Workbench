@@ -144,7 +144,6 @@ CREATE TABLE IF NOT EXISTS candidate_metrics (
     evaluated_at TEXT NOT NULL
 );
 """
-"""
 
 
 class Database:
@@ -182,28 +181,7 @@ class Database:
     def _initialize(self) -> None:
         with self.connect() as connection:
             connection.executescript(SCHEMA)
-<<<<<<< HEAD
             self._add_canon_fingerprint_columns(connection)
-
-    @staticmethod
-    def _add_canon_fingerprint_columns(connection: sqlite3.Connection) -> None:
-        """Additive migration for the canonical fingerprint columns.
-
-        ``CREATE TABLE IF NOT EXISTS`` never alters tables that already exist,
-        so a database created before the narrative-state fingerprint existed
-        must gain the column here. Rows that predate the column keep a NULL
-        fingerprint, which upper layers treat conservatively (never fresh).
-        """
-        for table in ("state_candidates", "applied_states"):
-            columns = {
-                row[1]
-                for row in connection.execute(f"PRAGMA table_info({table})")
-            }
-            if "canon_fingerprint_json" not in columns:
-                connection.execute(
-                    f"ALTER TABLE {table} ADD COLUMN canon_fingerprint_json TEXT"
-                )
-=======
             # Additive column backports. CREATE TABLE IF NOT EXISTS never
             # alters tables that already exist, so a database created by an
             # earlier build of this branch keeps working: each column is added
@@ -223,4 +201,22 @@ class Database:
                 except sqlite3.OperationalError as error:
                     if "duplicate column name" not in str(error):
                         raise
->>>>>>> f4182dd (fix: Pi review — switch abort, batch run id, bounded evaluator, CSRF guard)
+
+    @staticmethod
+    def _add_canon_fingerprint_columns(connection: sqlite3.Connection) -> None:
+        """Additive migration for the canonical fingerprint columns.
+
+        ``CREATE TABLE IF NOT EXISTS`` never alters tables that already exist,
+        so a database created before the narrative-state fingerprint existed
+        must gain the column here. Rows that predate the column keep a NULL
+        fingerprint, which upper layers treat conservatively (never fresh).
+        """
+        for table in ("state_candidates", "applied_states"):
+            columns = {
+                row[1]
+                for row in connection.execute(f"PRAGMA table_info({table})")
+            }
+            if "canon_fingerprint_json" not in columns:
+                connection.execute(
+                    f"ALTER TABLE {table} ADD COLUMN canon_fingerprint_json TEXT"
+                )

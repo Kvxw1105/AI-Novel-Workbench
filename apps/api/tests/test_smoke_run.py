@@ -4,15 +4,17 @@
 uvicorn（独占的临时 SQLite 数据库 + 空闲端口），再用真实 HTTP 客户端
 （httpx2）走通完整链路：
 
-  创建项目 → 蓝图解析/应用 → 多章生成/接受 → 重启恢复 →
-  导出备份包 → 导入为新项目并校验 Canon → 反向确认原项目未被改动 →
-  垃圾字节导入被拒绝且零写入
+  创建项目 → 蓝图解析/应用 → 批量生成 2 候选并接受第 1 → 应用叙事状态 →
+  多章生成/接受（连续上下文注入）→ 重启恢复 → 导出备份包 → 导入为新项目并
+  校验 Canon + 蓝图 + 已应用 state → 在新项目继续生成 → 反向确认原项目未被
+  改动 → 垃圾字节导入被拒绝且零写入
 
 使用默认 deterministic-local 适配器，不需要任何密钥。
 """
 from __future__ import annotations
 
 import io
+import json
 import os
 import socket
 import subprocess
@@ -216,29 +218,69 @@ def test_smoke_run_real_backup_restore_roundtrip(tmp_path: Path) -> None:
             assert response.status_code == 200, _context(response)
             assert response.json()["blueprint"]["revision"] == 1
 
-            # c. 多章生成/接受：第1章，再建第2、3章，逐章生成候选并接受
-            for number in (1, 2, 3):
-                if number > 1:
-                    created = client.post(f"/api/projects/{p1}/chapters")
-                    assert created.status_code == 201, _context(created)
-                    chapter = created.json()
-                    assert chapter["number"] == number
-                    chapter_ids[number] = chapter["id"]
-                candidate_response = client.post(
-                    f"/api/chapters/{chapter_ids[number]}/candidates",
-                    json={"instruction": "推进主线"},
+            # c. 第1章：批量生成 2 个候选（真实 batch 端点），接受第 1 个
+            batch_response = client.post(
+                f"/api/chapters/{chapter_ids[1]}/candidates/batch",
+                json={"instruction": "推进主线", "count": 2},
+            )
+            assert batch_response.status_code == 200, _context(batch_response)
+            batch = batch_response.json()
+            assert batch["requested_count"] == 2
+            assert batch["calls_made"] == 2
+            assert len(batch["candidates"]) == 2
+            first_candidate = batch["candidates"][0]
+            assert first_candidate["status"] == "pending"
+            # 尚未应用叙事状态：此时不应有【叙事状态】注入
+            assert "【叙事状态】" not in first_candidate["content"]
+            accept_1 = client.post(f"/api/candidates/{first_candidate['id']}/accept")
+            assert accept_1.status_code == 200, _context(accept_1)
+            accepted_1 = accept_1.json()
+            assert accepted_1["chapter"]["revision"] == 1
+            assert accepted_1["chapter"]["canon_text"] == first_candidate["content"]
+            canon_by_number[1] = accepted_1["chapter"]["canon_text"]
+            revision_by_number[1] = accepted_1["chapter"]["revision"]
+            state_chapter_revision = accepted_1["state_snapshot"]["chapter_revision"]
+            state_word_count = accepted_1["state_snapshot"]["state"]["word_count"]
+
+            # c2. 应用叙事状态：生成 state 候选 → 接受 → applied_states 建立
+            state_candidate = client.post(
+                f"/api/chapters/{chapter_ids[1]}/state-candidates"
+            )
+            assert state_candidate.status_code == 201, _context(state_candidate)
+            applied_response = client.post(
+                f"/api/state-candidates/{state_candidate.json()['id']}/accept"
+            )
+            assert applied_response.status_code == 200, _context(applied_response)
+            applied_body = applied_response.json()
+            assert applied_body["applied_state"]["version"] == 1
+            applied_state_id = applied_body["applied_state"]["id"]
+            applied_state_json = applied_body["applied_state"]["state"]
+
+            # d. 第2、3章：创建章节、批量生成并接受第 1 个；生成必须读取
+            #    连续上下文（已应用的【叙事状态】+ 正确【前章摘要】）
+            for number in (2, 3):
+                created = client.post(f"/api/projects/{p1}/chapters")
+                assert created.status_code == 201, _context(created)
+                chapter = created.json()
+                assert chapter["number"] == number
+                chapter_ids[number] = chapter["id"]
+                batch_response = client.post(
+                    f"/api/chapters/{chapter_ids[number]}/candidates/batch",
+                    json={"instruction": "推进主线", "count": 2},
                 )
-                assert candidate_response.status_code == 201, _context(candidate_response)
-                candidate = candidate_response.json()
-                assert candidate["status"] == "pending"
-                assert "【AI 续写" in candidate["content"]
-                accept_response = client.post(
-                    f"/api/candidates/{candidate['id']}/accept"
+                assert batch_response.status_code == 200, _context(batch_response)
+                next_batch = batch_response.json()
+                next_first = next_batch["candidates"][0]
+                # 连续上下文注入：已应用叙事状态 + 正确的前一章摘要
+                assert f"【叙事状态】v1" in next_first["content"], next_first["content"]
+                assert f"【前章摘要】第{number - 1}章" in next_first["content"], (
+                    next_first["content"]
                 )
-                assert accept_response.status_code == 200, _context(accept_response)
-                accepted = accept_response.json()
+                accept = client.post(f"/api/candidates/{next_first['id']}/accept")
+                assert accept.status_code == 200, _context(accept)
+                accepted = accept.json()
                 assert accepted["chapter"]["revision"] == 1
-                assert accepted["chapter"]["canon_text"] == candidate["content"]
+                assert accepted["chapter"]["canon_text"] == next_first["content"]
                 canon_by_number[number] = accepted["chapter"]["canon_text"]
                 revision_by_number[number] = accepted["chapter"]["revision"]
                 state_chapter_revision = accepted["state_snapshot"]["chapter_revision"]
@@ -273,7 +315,14 @@ def test_smoke_run_real_backup_restore_roundtrip(tmp_path: Path) -> None:
             assert blueprint.status_code == 200, _context(blueprint)
             assert blueprint.json()["revision"] == 1
 
-            # e. 导出：zip 备份包，含 manifest.json 与 project.json
+            # 已应用叙事状态在重启后仍在（id 不变）
+            reloaded_applied = client.get(f"/api/projects/{p1}/applied-state")
+            assert reloaded_applied.status_code == 200, _context(reloaded_applied)
+            assert reloaded_applied.json()["id"] == applied_state_id
+            assert reloaded_applied.json()["version"] == 1
+
+            # e. 导出：zip 备份包，含 manifest.json 与 project.json，
+            #    且 payload 携带已应用叙事状态（含版本与指纹）
             export = client.get(f"/api/backup/projects/{p1}/export")
             assert export.status_code == 200, _context(export)
             content_type = export.headers.get("content-type", "")
@@ -284,6 +333,15 @@ def test_smoke_run_real_backup_restore_roundtrip(tmp_path: Path) -> None:
                 names = archive.namelist()
                 assert any(name.endswith("manifest.json") for name in names), names
                 assert any(name.endswith("project.json") for name in names), names
+            exported_payload = json.loads(
+                zipfile.ZipFile(io.BytesIO(backup_bytes)).read("project.json")
+            )
+            assert exported_payload.get("applied_state") is not None
+            assert exported_payload["applied_state"]["version"] == 1
+            assert exported_payload["applied_state"]["canon_fingerprint"][0] == [
+                1,
+                1,
+            ]
 
             # f. 导入为新项目：201，新项目 p2 != p1，逐章 Canon / 蓝图 / 状态一致
             before = client.get("/api/projects")
@@ -316,6 +374,29 @@ def test_smoke_run_real_backup_restore_roundtrip(tmp_path: Path) -> None:
             imported_state = client.get(f"/api/projects/{p2}/state")
             assert imported_state.status_code == 200, _context(imported_state)
             assert imported_state.json()["state"]["word_count"] == state_word_count
+
+            # f2. 已应用叙事状态随导入迁移（指纹重映射到新章节 id 后仍新鲜）
+            imported_applied = client.get(f"/api/projects/{p2}/applied-state")
+            assert imported_applied.status_code == 200, _context(imported_applied)
+            imported_applied_body = imported_applied.json()
+            assert imported_applied_body["version"] == 1
+            assert imported_applied_body["state"] == applied_state_json
+
+            # f3. 导入后能继续生成：新项目第 2 章批量生成，且因为指纹已重映射，
+            #     连续上下文依然生效（叙事状态新鲜 + 正确的上一章摘要）
+            p2_chapter2 = next(
+                chapter
+                for chapter in p2_body["chapters"]
+                if chapter["number"] == 2
+            )
+            continued = client.post(
+                f"/api/chapters/{p2_chapter2['id']}/candidates/batch",
+                json={"instruction": "推进主线", "count": 2},
+            )
+            assert continued.status_code == 200, _context(continued)
+            continued_content = continued.json()["candidates"][0]["content"]
+            assert "【叙事状态】v1" in continued_content, continued_content
+            assert "【前章摘要】第1章" in continued_content, continued_content
 
             # g. 反向确认：导入未触碰原项目
             original = client.get(f"/api/projects/{p1}")

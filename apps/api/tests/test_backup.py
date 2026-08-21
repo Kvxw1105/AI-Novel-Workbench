@@ -23,6 +23,7 @@ from novel_workbench.backup import (
 )
 from novel_workbench.database import Database
 from novel_workbench.repository import NovelRepository
+from novel_workbench.state_service import StateService
 
 SAMPLE_OUTLINE = """# 烬海回声：书级大纲
 前提：一艘失踪三年的科考船突然向港口发送只属于一名调查员的私人记忆。
@@ -251,6 +252,7 @@ def test_export_import_roundtrip(tmp_path: Path):
         "commits": 2,
         "narrative_state": 2,
         "blueprint": True,
+        "applied_state": False,
     }
 
     # The original project is byte-for-byte untouched by the import.
@@ -312,6 +314,131 @@ def test_export_excludes_candidates_and_secrets(tmp_path: Path, monkeypatch):
     assert FAKE_KEY not in member_text
     assert CAND_MARKER.encode() not in archive
     assert FAKE_KEY.encode() not in archive
+
+
+def test_export_import_covers_applied_state_with_fingerprint_remap(tmp_path: Path):
+    """The applied narrative state is a formal asset: exported with version and
+    fingerprint, re-keyed by chapter number, and imported fresh with the
+    fingerprint remapped to the new chapter ids so the restored project's
+    state stays fresh and generation can continue. State *candidates* and
+    quality metrics remain excluded from the archive."""
+    db_path = tmp_path / "applied.db"
+    with TestClient(create_app(db_path)) as client:
+        project = create_project(client)
+        blueprint_candidate = client.post(
+            f"/api/projects/{project['id']}/blueprint-candidates",
+            json={"source_text": SAMPLE_OUTLINE, "source_format": "markdown"},
+        ).json()
+        assert (
+            client.post(
+                f"/api/blueprint-candidates/{blueprint_candidate['id']}/accept"
+            ).status_code
+            == 200
+        )
+        chapter = project["chapters"][0]
+        accepted = client.post(
+            f"/api/chapters/{chapter['id']}/candidates",
+            json={"instruction": "推进未知威胁"},
+        ).json()
+        assert (
+            client.post(f"/api/candidates/{accepted['id']}/accept").status_code == 200
+        )
+        state_candidate = client.post(
+            f"/api/chapters/{chapter['id']}/state-candidates"
+        )
+        assert state_candidate.status_code == 201
+        applied = client.post(
+            f"/api/state-candidates/{state_candidate.json()['id']}/accept"
+        )
+        assert applied.status_code == 200
+
+        # A second (pending) state candidate and an accepted batch (with
+        # metrics) are created through the API; markers are injected after the
+        # client is closed to avoid write-lock contention on the same DB.
+        extra_state = client.post(f"/api/chapters/{chapter['id']}/state-candidates")
+        assert extra_state.status_code == 201
+        extra_state_id = extra_state.json()["id"]
+        batch = client.post(
+            f"/api/chapters/{chapter['id']}/candidates/batch",
+            json={"instruction": "推进未知威胁", "count": 2},
+        ).json()
+        batch_candidate_id = batch["candidates"][0]["id"]
+
+    state_marker = "STATE_CANDIDATE_MARKER_XYZ"
+    metric_marker = "METRIC_MARKER_XYZ"
+    with sqlite3.connect(db_path) as connection:
+        connection.execute(
+            "UPDATE state_candidates SET state_json = ? WHERE id = ?",
+            (json.dumps({"characters": [{"name": state_marker, "knowledge": ""}]}), extra_state_id),
+        )
+        connection.execute(
+            """
+            UPDATE candidate_metrics
+            SET issues_json = ?
+            WHERE candidate_id = ?
+            """,
+            (json.dumps([metric_marker]), batch_candidate_id),
+        )
+
+    repository = NovelRepository(db_path)
+    original_applied = repository.get_applied_state(project["id"])
+    assert original_applied is not None
+    assert original_applied.canon_fingerprint is not None
+    # The fingerprint is keyed by the original chapter ids.
+    assert original_applied.canon_fingerprint[0][0] == chapter["id"]
+    assert state_marker in dump_db_text(db_path)
+    assert metric_marker in dump_db_text(db_path)
+
+    backup = BackupService(Database(db_path))
+    archive = backup.export_project(project["id"])
+    # State candidates and metrics markers never enter the archive.
+    with zipfile.ZipFile(io.BytesIO(archive)) as archive_file:
+        text = "\n".join(
+            archive_file.read(name).decode("utf-8")
+            for name in archive_file.namelist()
+        )
+    assert state_marker not in text
+    assert metric_marker not in text
+
+    exported_manifest, payload = validate_archive(archive)
+    exported_state = payload["applied_state"]
+    assert exported_state is not None
+    assert exported_state["version"] == original_applied.version
+    assert exported_state["state"] == original_applied.state
+    assert exported_state["source_chapter_number"] == 1
+    # The fingerprint is re-keyed by chapter number.
+    assert exported_state["canon_fingerprint"][0] == [1, original_applied.canon_fingerprint[0][1]]
+
+    result = backup.import_archive(archive)
+    new_id = result.project.id
+    assert new_id != project["id"]
+    assert result.imported["applied_state"] is True
+
+    imported_applied = repository.get_applied_state(new_id)
+    assert imported_applied is not None
+    assert imported_applied.version == original_applied.version
+    assert imported_applied.state == original_applied.state
+    assert imported_applied.source_chapter_revision == original_applied.source_chapter_revision
+    # Fingerprint remapped to the fresh chapter id of the imported project.
+    assert imported_applied.canon_fingerprint is not None
+    imported_chapter_ids = {item.id for item in result.project.chapters}
+    assert imported_applied.canon_fingerprint[0][0] in imported_chapter_ids
+    assert imported_applied.canon_fingerprint[0][1] == original_applied.canon_fingerprint[0][1]
+    assert imported_applied.source_commit_id is not None
+
+    # The restored applied state is NOT stale against the imported Canon, so
+    # continuity context keeps flowing on the restored project.
+    state_service = StateService(repository)
+    assert not state_service.applied_state_is_stale(imported_applied)
+
+    # ...and generation can continue on the restored project immediately.
+    with TestClient(create_app(db_path)) as client:
+        restored_chapter = client.get(f"/api/projects/{new_id}").json()["chapters"][0]
+        continuation = client.post(
+            f"/api/chapters/{restored_chapter['id']}/candidates",
+            json={"instruction": "续写下一章"},
+        )
+        assert continuation.status_code == 201
 
 
 # ---------------------------------------------------------------------------
