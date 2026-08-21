@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest'
 
-import type { AcceptResult, Candidate, Chapter, Project } from './api/types'
+import type {
+  AcceptResult,
+  Blueprint,
+  BlueprintAcceptResult,
+  BlueprintCandidate,
+  Candidate,
+  Chapter,
+  Project,
+} from './api/types'
 import type { WorkspaceAction, WorkspaceState } from './workspaceState'
 import {
   createNextChapterFlow,
@@ -38,6 +46,37 @@ const candidate: Candidate = {
   status: 'pending',
   created_at: '2026-08-10T00:01:00Z',
   accepted_at: null,
+}
+
+
+const blueprintCandidate: BlueprintCandidate = {
+  id: 'blueprint-candidate-1',
+  project_id: 'project-1',
+  premise: '一艘失踪三年的科考船，突然开始向港口发送私人记忆。',
+  characters: [{ name: '沈砚', role: '主角', summary: '负责接收记忆的调查员。' }],
+  world_rules: ['记忆无法伪造'],
+  chapter_plans: [{ number: 1, title: '雾港来信', summary: '第一封信抵达港口。' }],
+  source_text: '# 烬海回声',
+  source_format: 'markdown',
+  status: 'pending',
+  created_at: '2026-08-10T00:01:00Z',
+  accepted_at: null,
+}
+
+
+const blueprint: Blueprint = {
+  id: 'blueprint-1',
+  project_id: 'project-1',
+  revision: 1,
+  premise: blueprintCandidate.premise,
+  characters: blueprintCandidate.characters,
+  world_rules: blueprintCandidate.world_rules,
+  chapter_plans: blueprintCandidate.chapter_plans,
+  source_text: blueprintCandidate.source_text,
+  source_format: blueprintCandidate.source_format,
+  candidate_id: 'blueprint-candidate-1',
+  created_at: '2026-08-10T00:02:00Z',
+  updated_at: '2026-08-10T00:02:00Z',
 }
 
 
@@ -415,6 +454,136 @@ describe('workspace state', () => {
 
       expect(saveCalled).toBe(false)
       expect(result).toBe(nextChapter)
+    })
+  })
+
+  describe('book-level blueprint', () => {
+    function openProject(): WorkspaceState {
+      return workspaceReducer(initialWorkspaceState, {
+        type: 'projectSelected',
+        project,
+      })
+    }
+
+    it('only sets the pending blueprint, leaving the draft and chapter candidate alone', () => {
+      const generated = workspaceReducer(openProject(), {
+        type: 'blueprintGenerated',
+        candidate: blueprintCandidate,
+      })
+
+      expect(generated.pendingBlueprint?.id).toBe('blueprint-candidate-1')
+      expect(generated.draftText).toBe('作者正文')
+      expect(generated.dirty).toBe(false)
+      expect(generated.activeProject?.chapters[0].canon_text).toBe('作者正文')
+      expect(generated.pendingCandidate).toBeNull()
+      expect(generated.appliedBlueprint).toBeNull()
+      expect(generated.blueprintBusy).toBe(false)
+    })
+
+    it('drops a blueprint candidate generated for a different project', () => {
+      const generated = workspaceReducer(openProject(), {
+        type: 'blueprintGenerated',
+        candidate: { ...blueprintCandidate, project_id: 'other-project' },
+      })
+
+      expect(generated.pendingBlueprint).toBeNull()
+      expect(generated.blueprintBusy).toBe(false)
+    })
+
+    it('applies the blueprint and clears the pending candidate', () => {
+      const generated = workspaceReducer(openProject(), {
+        type: 'blueprintGenerated',
+        candidate: blueprintCandidate,
+      })
+      const result: BlueprintAcceptResult = {
+        blueprint,
+        candidate: { ...blueprintCandidate, status: 'accepted', accepted_at: '2026-08-10T00:02:00Z' },
+      }
+
+      const applied = workspaceReducer(generated, { type: 'blueprintApplied', result })
+
+      expect(applied.appliedBlueprint?.id).toBe('blueprint-1')
+      expect(applied.appliedBlueprint?.revision).toBe(1)
+      expect(applied.pendingBlueprint).toBeNull()
+      expect(applied.blueprintBusy).toBe(false)
+      expect(applied.draftText).toBe('作者正文')
+    })
+
+    it('discard clears only the pending blueprint', () => {
+      const generated = workspaceReducer(openProject(), {
+        type: 'blueprintGenerated',
+        candidate: blueprintCandidate,
+      })
+
+      const discarded = workspaceReducer(generated, { type: 'blueprintDiscarded' })
+
+      expect(discarded.pendingBlueprint).toBeNull()
+      expect(discarded.blueprintBusy).toBe(false)
+      expect(discarded.appliedBlueprint).toBeNull()
+      expect(discarded.draftText).toBe('作者正文')
+    })
+
+    it('blueprintLoaded(null) clears the applied blueprint', () => {
+      const applied = workspaceReducer(openProject(), {
+        type: 'blueprintApplied',
+        result: { blueprint, candidate: blueprintCandidate },
+      })
+      expect(applied.appliedBlueprint).not.toBeNull()
+
+      const reloaded = workspaceReducer(applied, { type: 'blueprintLoaded', blueprint: null })
+
+      expect(reloaded.appliedBlueprint).toBeNull()
+      expect(reloaded.blueprintBusy).toBe(false)
+    })
+
+    it('switching projects resets every blueprint field', () => {
+      const withCandidate = workspaceReducer(openProject(), {
+        type: 'blueprintGenerated',
+        candidate: blueprintCandidate,
+      })
+      // blueprintLoaded keeps the pending candidate while setting the applied
+      // blueprint, so all three fields can be asserted in one pass.
+      const withBlueprint = workspaceReducer(withCandidate, {
+        type: 'blueprintLoaded',
+        blueprint,
+      })
+      const busy = workspaceReducer(withBlueprint, { type: 'blueprintApplyStarted' })
+      expect(busy.pendingBlueprint).not.toBeNull()
+      expect(busy.appliedBlueprint).not.toBeNull()
+      expect(busy.blueprintBusy).toBe(true)
+
+      const reselected = workspaceReducer(busy, { type: 'projectSelected', project })
+
+      expect(reselected.pendingBlueprint).toBeNull()
+      expect(reselected.appliedBlueprint).toBeNull()
+      expect(reselected.blueprintBusy).toBe(false)
+    })
+
+    it('a failed action resets the blueprint busy flag', () => {
+      const started = workspaceReducer(initialWorkspaceState, { type: 'blueprintApplyStarted' })
+      expect(started.blueprintBusy).toBe(true)
+
+      const failed = workspaceReducer(started, { type: 'failed', message: '本地服务请求失败' })
+
+      expect(failed.blueprintBusy).toBe(false)
+    })
+
+    it('keeps chapter candidates and blueprint candidates independent', () => {
+      const selected = openProject()
+      const withChapter = workspaceReducer(selected, {
+        type: 'candidateGenerated',
+        candidate,
+      })
+      expect(withChapter.pendingCandidate?.id).toBe('candidate-1')
+
+      const withBlueprint = workspaceReducer(withChapter, {
+        type: 'blueprintGenerated',
+        candidate: blueprintCandidate,
+      })
+
+      expect(withBlueprint.pendingCandidate?.id).toBe('candidate-1')
+      expect(withBlueprint.pendingBlueprint?.id).toBe('blueprint-candidate-1')
+      expect(withBlueprint.activeProject?.chapters[0].canon_text).toBe('作者正文')
     })
   })
 })

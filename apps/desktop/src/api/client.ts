@@ -1,5 +1,9 @@
 import type {
   AcceptResult,
+  Blueprint,
+  BlueprintAcceptResult,
+  BlueprintCandidate,
+  BlueprintSourceFormat,
   Candidate,
   Chapter,
   ChapterUpdate,
@@ -82,6 +86,27 @@ export function createApiClient(
       request<AcceptResult>(`/api/candidates/${candidateId}/accept`, {
         method: 'POST',
       }),
+    generateBlueprintCandidate: (
+      projectId: string,
+      sourceText: string,
+      sourceFormat: BlueprintSourceFormat,
+    ) =>
+      request<BlueprintCandidate>(`/api/projects/${projectId}/blueprint-candidates`, {
+        method: 'POST',
+        body: JSON.stringify({ source_text: sourceText, source_format: sourceFormat }),
+      }),
+    listBlueprintCandidates: (projectId: string) =>
+      request<BlueprintCandidate[]>(`/api/projects/${projectId}/blueprint-candidates`),
+    acceptBlueprintCandidate: (candidateId: string) =>
+      request<BlueprintAcceptResult>(`/api/blueprint-candidates/${candidateId}/accept`, {
+        method: 'POST',
+      }),
+    rejectBlueprintCandidate: (candidateId: string) =>
+      request<BlueprintCandidate>(`/api/blueprint-candidates/${candidateId}/reject`, {
+        method: 'POST',
+      }),
+    getBlueprint: (projectId: string) =>
+      request<Blueprint>(`/api/projects/${projectId}/blueprint`),
   }
 }
 

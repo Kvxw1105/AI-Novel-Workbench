@@ -35,6 +35,37 @@ const candidate = {
 }
 
 
+const blueprintCandidate = {
+  id: 'blueprint-candidate-1',
+  project_id: 'project-1',
+  premise: '一艘失踪三年的科考船，突然开始向港口发送只属于一名调查员的私人记忆。',
+  characters: [{ name: '沈砚', role: '主角', summary: '负责接收记忆的调查员。' }],
+  world_rules: ['记忆无法伪造'],
+  chapter_plans: [{ number: 1, title: '雾港来信', summary: '第一封信抵达港口。' }],
+  source_text: '# 烬海回声\n',
+  source_format: 'markdown' as const,
+  status: 'pending' as const,
+  created_at: '2026-08-10T00:00:00Z',
+  accepted_at: null,
+}
+
+
+const blueprint = {
+  id: 'blueprint-1',
+  project_id: 'project-1',
+  revision: 1,
+  premise: blueprintCandidate.premise,
+  characters: blueprintCandidate.characters,
+  world_rules: blueprintCandidate.world_rules,
+  chapter_plans: blueprintCandidate.chapter_plans,
+  source_text: blueprintCandidate.source_text,
+  source_format: blueprintCandidate.source_format,
+  candidate_id: 'blueprint-candidate-1',
+  created_at: '2026-08-10T00:00:00Z',
+  updated_at: '2026-08-10T00:00:00Z',
+}
+
+
 describe('local creation API client', () => {
   it('creates a project through the sidecar contract', async () => {
     const fetcher = vi.fn().mockResolvedValue(
@@ -191,5 +222,98 @@ describe('local creation API client', () => {
 
     await expect(request).rejects.toBeInstanceOf(ApiError)
     await expect(request).rejects.toMatchObject({ status: 503, detail: null })
+  })
+
+  it('generates a blueprint candidate from pasted outline text', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(blueprintCandidate), { status: 201 }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    await expect(
+      client.generateBlueprintCandidate('project-1', '# 烬海回声\n', 'markdown'),
+    ).resolves.toEqual(blueprintCandidate)
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://127.0.0.1:8765/api/projects/project-1/blueprint-candidates',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ source_text: '# 烬海回声\n', source_format: 'markdown' }),
+      }),
+    )
+  })
+
+  it('lists the blueprint candidates of a project', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify([blueprintCandidate]), { status: 200 }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    await expect(client.listBlueprintCandidates('project-1')).resolves.toEqual([blueprintCandidate])
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://127.0.0.1:8765/api/projects/project-1/blueprint-candidates',
+      expect.any(Object),
+    )
+  })
+
+  it('accepts a blueprint candidate into the formal blueprint', async () => {
+    const accepted = {
+      blueprint,
+      candidate: { ...blueprintCandidate, status: 'accepted', accepted_at: '2026-08-10T00:01:00Z' },
+    }
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(accepted), { status: 200 }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    await expect(client.acceptBlueprintCandidate('blueprint-candidate-1')).resolves.toEqual(accepted)
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://127.0.0.1:8765/api/blueprint-candidates/blueprint-candidate-1/accept',
+      expect.objectContaining({ method: 'POST' }),
+    )
+  })
+
+  it('rejects a blueprint candidate without touching the blueprint', async () => {
+    const rejected = { ...blueprintCandidate, status: 'rejected', accepted_at: null }
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(rejected), { status: 200 }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    await expect(client.rejectBlueprintCandidate('blueprint-candidate-1')).resolves.toEqual(rejected)
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://127.0.0.1:8765/api/blueprint-candidates/blueprint-candidate-1/reject',
+      expect.objectContaining({ method: 'POST' }),
+    )
+  })
+
+  it('loads the applied blueprint of a project', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(blueprint), { status: 200 }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    await expect(client.getBlueprint('project-1')).resolves.toEqual(blueprint)
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://127.0.0.1:8765/api/projects/project-1/blueprint',
+      expect.any(Object),
+    )
+  })
+
+  it('maps a missing blueprint to a 404 ApiError', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ detail: { code: 'blueprint_not_found' } }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    const request = client.getBlueprint('project-1')
+
+    await expect(request).rejects.toBeInstanceOf(ApiError)
+    await expect(request).rejects.toMatchObject({
+      status: 404,
+      detail: { code: 'blueprint_not_found' },
+    })
   })
 })

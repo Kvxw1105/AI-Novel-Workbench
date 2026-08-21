@@ -60,6 +60,35 @@ CREATE TABLE IF NOT EXISTS narrative_state_snapshots (
     created_at TEXT NOT NULL,
     UNIQUE(chapter_id, chapter_revision)
 );
+
+CREATE TABLE IF NOT EXISTS blueprint_candidates (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    premise TEXT NOT NULL,
+    characters_json TEXT NOT NULL,
+    world_rules_json TEXT NOT NULL,
+    chapter_plans_json TEXT NOT NULL,
+    source_text TEXT NOT NULL,
+    source_format TEXT NOT NULL CHECK(source_format IN ('markdown', 'plain_text')),
+    status TEXT NOT NULL CHECK(status IN ('pending', 'accepted', 'rejected')),
+    created_at TEXT NOT NULL,
+    accepted_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS blueprints (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL UNIQUE REFERENCES projects(id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL DEFAULT 0,
+    premise TEXT NOT NULL,
+    characters_json TEXT NOT NULL,
+    world_rules_json TEXT NOT NULL,
+    chapter_plans_json TEXT NOT NULL,
+    source_text TEXT NOT NULL,
+    source_format TEXT NOT NULL,
+    candidate_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 

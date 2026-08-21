@@ -1,18 +1,146 @@
 from __future__ import annotations
 
+import json
 import re
-from typing import Protocol
+from typing import Any, Protocol
 
-from .models import AcceptResult, Candidate, Chapter
-from .repository import NovelRepository, StaleRevisionError
+from pydantic import ValidationError
+
+from .models import (
+    AcceptResult,
+    Blueprint,
+    BlueprintAcceptResult,
+    BlueprintCandidate,
+    BlueprintChapterPlan,
+    BlueprintCharacter,
+    Candidate,
+    Chapter,
+)
+from .repository import NovelRepository, RepositoryNotFoundError, StaleRevisionError
+from .schemas import NormalizedBlueprint
 
 
 class ModelAdapter(Protocol):
     def generate(self, *, chapter: Chapter, instruction: str) -> str: ...
 
+    def normalize_outline(self, *, source_text: str, source_format: str) -> str: ...
+
 
 class StateExtractor(Protocol):
     def extract(self, *, chapter: Chapter, candidate: Candidate) -> dict[str, object]: ...
+
+
+# ---------------------------------------------------------------------------
+# Deterministic outline parsing
+# ---------------------------------------------------------------------------
+#
+# ``DeterministicModelAdapter.normalize_outline`` is a pure, deterministic
+# parser: the same input text always yields the same JSON (no randomness, no
+# model call). It powers the default local provider and keeps tests stable.
+
+_CN_DIGITS = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+_CN_UNITS = {"十": 10, "百": 100}
+
+_PREMISE_RE = re.compile(r"^\s*(?:前提|简介|Premise)\s*[:：]\s*(.*?)\s*$")
+_KIND_RE = re.compile(r"角色|人物|Character")
+_RULE_RE = re.compile(r"规则|设定|Rule|World")
+_BULLET_RE = re.compile(r"^\s*[-*]\s*(.*)$")
+_CHAPTER_PLAN_RE = re.compile(
+    r"^\s*#{0,6}\s*"
+    r"(?:第\s*(?P<cn>[一二三四五六七八九十百]+)\s*章"
+    r"|第\s*(?P<num>\d+)\s*章"
+    r"|Chapter\s+(?P<cap>\d+))"
+    r"\s*[:：]?\s*(?P<title>.*?)\s*$"
+)
+
+
+def _cn_to_int(text: str) -> int | None:
+    """Convert a Chinese numeral up to 百 (100) into an int.
+
+    Returns ``None`` when the text is not a well-formed numeral, so callers
+    can fall back to the chapter's ordinal position.
+    """
+    if not text:
+        return None
+    total = 0
+    current = 0
+    for char in text:
+        if char in _CN_DIGITS:
+            current = _CN_DIGITS[char]
+        elif char in _CN_UNITS:
+            unit = _CN_UNITS[char]
+            if current == 0:
+                current = 1
+            total += current * unit
+            current = 0
+        else:
+            return None
+    return total + current
+
+
+def _parse_outline(source_text: str) -> dict[str, Any]:
+    lines = source_text.splitlines()
+    premise = ""
+    premise_found = False
+    for line in lines:
+        premise_match = _PREMISE_RE.match(line)
+        if premise_match:
+            premise = premise_match.group(1)
+            premise_found = True
+            break
+    if not premise_found:
+        for line in lines:
+            stripped = line.strip()
+            if stripped:
+                premise = stripped
+                break
+
+    characters: list[dict[str, str]] = []
+    world_rules: list[str] = []
+    chapter_plans: list[dict[str, Any]] = []
+    ordinal = 0  # ordinal of each matched chapter line, for number fallback
+
+    for line in lines:
+
+        bullet_match = _BULLET_RE.match(line)
+        if bullet_match:
+            content = bullet_match.group(1).strip()
+            if _KIND_RE.search(content):
+                parts = re.split(r"[：:]", content)
+                characters.append(
+                    {
+                        "name": parts[1].strip() if len(parts) > 1 else "",
+                        "role": parts[2].strip() if len(parts) > 2 else "",
+                        "summary": "：".join(part.strip() for part in parts[3:]),
+                    }
+                )
+            elif _RULE_RE.search(content):
+                world_rules.append(content)
+
+        chapter_match = _CHAPTER_PLAN_RE.match(line)
+        if chapter_match:
+            ordinal += 1
+            cn = chapter_match.group("cn")
+            if cn is not None:
+                number = _cn_to_int(cn)
+            else:
+                number = int(chapter_match.group("num") or chapter_match.group("cap"))
+            if number is None:
+                number = ordinal
+            chapter_plans.append(
+                {
+                    "number": number,
+                    "title": chapter_match.group("title"),
+                    "summary": "",
+                }
+            )
+
+    return {
+        "premise": premise,
+        "characters": characters,
+        "world_rules": world_rules,
+        "chapter_plans": chapter_plans,
+    }
 
 
 class DeterministicModelAdapter:
@@ -25,6 +153,9 @@ class DeterministicModelAdapter:
             "雾里的广播再次响起，短促的杂音之后，有人准确叫出了他的名字。"
             "沈砚没有回头，只把那串陌生坐标记进了腕表。"
         )
+
+    def normalize_outline(self, *, source_text: str, source_format: str) -> str:
+        return json.dumps(_parse_outline(source_text), ensure_ascii=False)
 
 
 class BasicNarrativeStateExtractor:
@@ -50,6 +181,20 @@ class StaleCandidateError(RuntimeError):
         )
 
 
+class BlueprintValidationError(RuntimeError):
+    """The adapter's normalized outline failed schema validation."""
+
+
+class StaleBlueprintCandidateError(RuntimeError):
+    def __init__(self, candidate_id: str, status: str) -> None:
+        self.candidate_id = candidate_id
+        self.status = status
+        super().__init__(
+            f"blueprint candidate {candidate_id} is already {status}; only "
+            "pending candidates can be accepted or rejected"
+        )
+
+
 class CreationService:
     def __init__(
         self,
@@ -62,8 +207,36 @@ class CreationService:
         self.model_adapter = model_adapter
         self.state_extractor = state_extractor or BasicNarrativeStateExtractor()
 
+    @staticmethod
+    def _blueprint_context(blueprint: Blueprint, chapter_number: int) -> str:
+        """Render an applied blueprint into a stable, deterministic context.
+
+        Only the chapter plan whose ``number`` matches the target chapter is
+        injected; when there is no matching plan the 本章计划 segment is
+        omitted entirely.
+        """
+        segments = [f"【蓝图】前提：{blueprint.premise}"]
+        if blueprint.characters:
+            characters = "；".join(
+                f"{char.name}({char.role})" if char.role else char.name
+                for char in blueprint.characters
+            )
+            segments.append(f"角色：{characters}")
+        if blueprint.world_rules:
+            segments.append(f"世界规则：{'；'.join(blueprint.world_rules)}")
+        for plan in blueprint.chapter_plans:
+            if plan.number == chapter_number:
+                segments.append(f"本章计划：第{plan.number}章 {plan.title}")
+                break
+        return "；".join(segments)
+
     def generate_candidate(self, chapter_id: str, instruction: str) -> Candidate:
         chapter = self.repository.get_chapter(chapter_id)
+        blueprint = self.repository.get_applied_blueprint(chapter.project_id)
+        if blueprint is not None:
+            instruction = (
+                f"{self._blueprint_context(blueprint, chapter.number)}\n{instruction}"
+            )
         continuation = self.model_adapter.generate(
             chapter=chapter, instruction=instruction
         )
@@ -91,3 +264,61 @@ class CreationService:
             raise StaleCandidateError(
                 error.expected_revision, error.actual_revision
             ) from error
+
+
+class BlueprintService:
+    def __init__(
+        self, repository: NovelRepository, model_adapter: ModelAdapter
+    ) -> None:
+        self.repository = repository
+        self.model_adapter = model_adapter
+
+    def generate_blueprint_candidate(
+        self,
+        project_id: str,
+        *,
+        source_text: str,
+        source_format: str,
+    ) -> BlueprintCandidate:
+        if self.repository.get_project(project_id) is None:
+            raise RepositoryNotFoundError(f"project {project_id} was not found")
+        raw = self.model_adapter.normalize_outline(
+            source_text=source_text, source_format=source_format
+        )
+        try:
+            normalized = NormalizedBlueprint.model_validate_json(raw)
+        except ValidationError as error:
+            raise BlueprintValidationError(
+                f"normalized outline failed validation: {error}"
+            ) from error
+        return self.repository.create_blueprint_candidate(
+            project_id=project_id,
+            premise=normalized.premise,
+            characters=[
+                BlueprintCharacter(name=char.name, role=char.role, summary=char.summary)
+                for char in normalized.characters
+            ],
+            world_rules=tuple(normalized.world_rules),
+            chapter_plans=[
+                BlueprintChapterPlan(
+                    number=plan.number, title=plan.title, summary=plan.summary
+                )
+                for plan in normalized.chapter_plans
+            ],
+            source_text=source_text,
+            source_format=source_format,
+        )
+
+    def list_blueprint_candidates(
+        self, project_id: str
+    ) -> tuple[BlueprintCandidate, ...]:
+        return self.repository.list_blueprint_candidates(project_id)
+
+    def reject_blueprint_candidate(self, candidate_id: str) -> BlueprintCandidate:
+        return self.repository.reject_blueprint_candidate(candidate_id)
+
+    def accept_blueprint_candidate(self, candidate_id: str) -> BlueprintAcceptResult:
+        return self.repository.accept_blueprint_candidate(candidate_id)
+
+    def get_applied_blueprint(self, project_id: str) -> Blueprint | None:
+        return self.repository.get_applied_blueprint(project_id)
