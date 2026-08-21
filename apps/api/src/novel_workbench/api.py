@@ -57,6 +57,13 @@ def _stale_blueprint_candidate(error: StaleBlueprintCandidateError) -> HTTPExcep
     )
 
 
+# starlette renamed the 422 constant to HTTP_422_UNPROCESSABLE_CONTENT in
+# newer releases, while older starlette only ships HTTP_422_UNPROCESSABLE_ENTITY.
+# A plain int keeps the schema-error status stable across both dependency
+# ranges instead of depending on which starlette version is installed.
+_HTTP_422_UNPROCESSABLE_CONTENT = 422
+
+
 def create_app(database_path: str | Path | None = None) -> FastAPI:
     resolved_path = Path(
         database_path
@@ -215,7 +222,7 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
             # The adapter produced JSON the blueprint schema rejects. Keep the
             # validation detail (no upstream or key material can reach here).
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                status_code=_HTTP_422_UNPROCESSABLE_CONTENT,
                 detail={
                     "code": "invalid_blueprint",
                     "message": str(error),
