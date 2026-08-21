@@ -52,14 +52,30 @@ SQLite
 
 ## 本地运行
 
-需要 Node.js 20+、pnpm 与 Python 3.12+。首次运行：
+需要 Node.js 20+、pnpm 与 Python 3.12+。首次运行先安装依赖：
 
 ```powershell
 pnpm install
 python -m venv apps/api/.venv
 apps/api/.venv/Scripts/python.exe -m pip install -r apps/api/requirements-dev.txt
-pnpm dev
 ```
+
+之后每次启动使用统一入口，它会自动完成「启动前检查 → 启动 API+Web → 健康轮询」：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/start.ps1
+```
+
+`start.ps1` 先运行 `scripts/doctor.ps1` 做启动前检查（Python 环境与依赖、Node/pnpm、前端依赖、`data/` 可写、8765/5173 端口占用、模型供应商配置）；任一关键项未通过即中止并列出失败项，不会启动任何进程。通过后调用 `scripts/dev.ps1` 启动 API 与 Web（沿用既有的 `.runtime` 日志与进程记录），并轮询 `http://127.0.0.1:8765/api/readiness` 直到 `status=ready`（数据库可用且模型配置齐备）才宣告启动成功。
+
+也可以单独执行检查（不启动任何进程）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/doctor.ps1          # 人类可读中文摘要
+powershell -ExecutionPolicy Bypass -File scripts/doctor.ps1 -Json    # 只向 stdout 输出结构化 JSON，供脚本消费
+```
+
+结构化报告写入 `.runtime/doctor-report.json`（含逐项 check 的 name/status/detail、总体 ok 开关与 generated_at）。检查只报告「是否配置」，绝不回显任何环境变量值（尤其 API 密钥）。
 
 启动后访问：
 
@@ -86,6 +102,22 @@ powershell -ExecutionPolicy Bypass -File scripts/stop-dev.ps1
 - 上述配置在进程启动时读取一次，修改环境变量后需**重启 API 进程**才会生效（配置错误会直接导致启动失败）。
 
 `NOVEL_WORKBENCH_OPENAI_BASE_URL` 需填写到版本化 API 根（如 `https://host/v1`），不要填到 `/chat/completions`；适配器会自行追加该路径。
+
+### 数据安全：备份 / 导入与就绪诊断
+
+- `GET /api/readiness`：结构化就绪与诊断，包含存储与模型配置状态，不回显密钥。
+- `GET /api/backup/projects/{id}/export`：导出单个项目的备份包（zip），包含项目元数据、全部章节 Canon、蓝图与叙事状态快照；不含候选、密钥或日志。
+- `POST /api/backup/import`：导入备份包（multipart，字段名 `file`，文件名如 `backup.zip`）。导入永远创建为**新项目**，绝不覆盖或改写已有项目；校验失败零写入（不留半成品数据）。
+
+### 自动 Smoke Run
+
+仓库内置一条真实运行的全链路冒烟测试：用真实子进程启动 API（独占临时 SQLite 数据库 + 空闲端口），再以真实 HTTP 走通「创建项目 → 蓝图解析与应用 → 多章生成/接受 → 重启恢复 → 导出 → 导入校验」全流程：
+
+```bash
+apps/api/.venv/Scripts/python.exe -m pytest apps/api/tests/test_smoke_run.py -q
+```
+
+测试覆盖：重启后 Canon / 章节编号 / 蓝图 revision / 叙事状态与重启前一致；导出包可被导入为新项目且逐章 Canon 一致、蓝图与字数状态一致；导入不触碰原项目；垃圾字节导入被拒绝且零写入。全程不 mock，使用默认 `deterministic-local` 适配器，无需任何密钥。
 
 生产构建与静态检查：
 
