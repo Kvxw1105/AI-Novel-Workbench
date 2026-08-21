@@ -21,6 +21,11 @@ class CandidateCreate(BaseModel):
     instruction: str = Field(min_length=1, max_length=4000)
 
 
+class CandidateBatchCreate(BaseModel):
+    instruction: str = Field(min_length=1, max_length=4000)
+    count: int = Field(default=2, ge=1, le=3)
+
+
 class BlueprintCreate(BaseModel):
     source_text: str = Field(min_length=1, max_length=100_000)
     source_format: Literal["markdown", "plain_text"] = "markdown"

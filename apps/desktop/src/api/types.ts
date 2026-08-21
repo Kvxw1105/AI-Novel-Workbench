@@ -63,6 +63,63 @@ export type AcceptResult = {
   state_snapshot: NarrativeStateSnapshot
 }
 
+export type EvaluatorDimension = {
+  name: string
+  score: number
+  status: 'pass' | 'warn' | 'fail' | 'na'
+  detail: string
+  evidence: Record<string, unknown>
+}
+
+export type CandidateMetrics = {
+  evaluator_version: string
+  is_heuristic: boolean
+  disclaimer: string
+  overall_score: number
+  dimensions: EvaluatorDimension[]
+  issues: string[]
+  /** True when the input exceeded the evaluation window: scores describe the
+   *  sampled prefix, and issues carry a "sampled:" entry. */
+  sampled: boolean
+  sampled_input_chars: number
+  evaluated_at: string
+}
+
+/** A candidate produced as part of a multi-candidate batch generation. */
+export type GeneratorCandidate = Candidate & {
+  index_in_batch: number
+  metrics: CandidateMetrics | null
+}
+
+export type CandidateBatch = {
+  chapter_id: string
+  /** Unique id of this generation request; two identical requests have
+   *  different batch_id but may share batch_fingerprint. */
+  batch_id: string
+  source_revision: number
+  requested_count: number
+  calls_made: number
+  provider_name: string
+  batch_fingerprint: string
+  warnings: string[]
+  candidates: GeneratorCandidate[]
+}
+
+export type CandidateListItem = {
+  candidate: Candidate
+  context: {
+    batch_id: string
+    batch_fingerprint: string
+    index_in_batch: number
+    requested_count: number
+    provider_name: string
+    calls_made: number
+    instruction: string
+    created_at: string
+  } | null
+  metrics: CandidateMetrics | null
+}
+
 export type ProjectCreate = Pick<Project, 'title' | 'premise' | 'genre'>
 
 export type ChapterUpdate = Pick<Chapter, 'title' | 'canon_text'> & {

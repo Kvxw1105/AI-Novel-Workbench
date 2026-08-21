@@ -5,17 +5,28 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, status
+from fastapi import FastAPI, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from . import adapters
+from .evaluation import metrics_to_dict
+from .models import CandidateContext
 from .repository import (
     NovelRepository,
     RepositoryNotFoundError,
+    StaleCandidateStatusError,
     StaleRevisionError,
 )
-from .schemas import BlueprintCreate, CandidateCreate, ChapterUpdate, ProjectCreate
+from .schemas import (
+    BlueprintCreate,
+    CandidateBatchCreate,
+    CandidateCreate,
+    ChapterUpdate,
+    ProjectCreate,
+)
 from .service import (
+    BatchModelRequestError,
     BlueprintService,
     BlueprintValidationError,
     CreationService,
@@ -63,6 +74,42 @@ def _stale_blueprint_candidate(error: StaleBlueprintCandidateError) -> HTTPExcep
 # ranges instead of depending on which starlette version is installed.
 _HTTP_422_UNPROCESSABLE_CONTENT = 422
 
+# Origins allowed for cross-origin writes. Both the CSRF guard below and the
+# CORS middleware share this list, so they can never drift apart.
+_ALLOWED_DEV_ORIGINS = frozenset(
+    {
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+        "http://127.0.0.1:4174",
+        "http://localhost:4174",
+    }
+)
+
+# Methods with side effects; a cross-site simple request (no custom header)
+# must not be able to reach them from a foreign origin.
+_MUTATING_METHODS = frozenset({"POST", "PATCH", "PUT", "DELETE"})
+
+# Custom intent header sent by the desktop client. A browser page cannot add
+# this header cross-origin without first passing the CORS preflight, which is
+# already restricted to _ALLOWED_DEV_ORIGINS — so its presence is a trusted
+# signal. It keeps the API friendly to non-browser callers (curl, tests,
+# desktop backends) that send no Origin at all.
+_INTENT_HEADER = "x-requested-with"
+
+
+def _context_payload(context: CandidateContext) -> dict[str, Any]:
+    """Serialize a candidate context, exposing run_id as batch_id."""
+    return {
+        "batch_id": context.run_id,
+        "batch_fingerprint": context.batch_fingerprint,
+        "index_in_batch": context.index_in_batch,
+        "requested_count": context.requested_count,
+        "provider_name": context.provider_name,
+        "calls_made": context.calls_made,
+        "instruction": context.instruction,
+        "created_at": context.created_at,
+    }
+
 
 def create_app(database_path: str | Path | None = None) -> FastAPI:
     resolved_path = Path(
@@ -79,16 +126,50 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
     app.state.blueprint_service = blueprint_service
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            "http://127.0.0.1:5173",
-            "http://localhost:5173",
-            "http://127.0.0.1:4174",
-            "http://localhost:4174",
-        ],
+        allow_origins=sorted(_ALLOWED_DEV_ORIGINS),
         allow_credentials=False,
         allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
-        allow_headers=["Content-Type"],
+        # X-Requested-With must be preflight-allowable or the browser would
+        # reject the desktop client's intent header before it is ever sent.
+        allow_headers=["Content-Type", "X-Requested-With"],
     )
+
+    @app.middleware("http")
+    async def guard_mutating_requests(request: Request, call_next: Any) -> Response:
+        """Block cross-origin writes from unapproved origins.
+
+        A mutating request (POST/PATCH/PUT/DELETE under /api) is rejected with
+        403 *before* the endpoint runs — so a rejected request can never write
+        — unless one of these holds:
+
+        * no ``Origin`` header at all (curl, TestClient, desktop tooling), or
+        * the ``Origin`` is one of the allowed local dev origins, or
+        * the request carries the desktop client's intent header
+          (``X-Requested-With``), which foreign browser pages cannot forge
+          without passing the CORS preflight first.
+
+        The error body stays generic: nothing about the request (origin, key
+        material, upstream detail) is echoed back.
+        """
+        if (
+            request.method in _MUTATING_METHODS
+            and request.url.path.startswith("/api/")
+        ):
+            origin = request.headers.get("origin")
+            if origin:
+                allowed = origin in _ALLOWED_DEV_ORIGINS
+                has_intent = request.headers.get(_INTENT_HEADER) is not None
+                if not allowed and not has_intent:
+                    return JSONResponse(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        content={
+                            "detail": {
+                                "code": "origin_not_allowed",
+                                "message": "跨源写入被拒绝：请求来源未被允许。",
+                            }
+                        },
+                    )
+        return await call_next(request)
 
     @app.get("/api/health")
     def health() -> dict[str, str]:
@@ -202,6 +283,97 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
                 },
             ) from error
         return asdict(result)
+
+    @app.post("/api/chapters/{chapter_id}/candidates/batch")
+    def generate_candidates_batch(
+        chapter_id: str, payload: CandidateBatchCreate
+    ) -> dict[str, Any]:
+        try:
+            result = service.generate_candidates_batch(
+                chapter_id, payload.instruction.strip(), payload.count
+            )
+        except RepositoryNotFoundError:
+            raise _not_found("chapter", chapter_id) from None
+        except adapters.ModelConfigurationError:
+            # Provider config missing/invalid at request time. Keep the body
+            # generic: never expose upstream detail or the API key.
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "code": "model_configuration",
+                    "message": "真实模型供应商配置缺失或无效。",
+                },
+            ) from None
+        except BatchModelRequestError as error:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail={
+                    "code": "model_unavailable",
+                    "message": "模型供应商请求失败，请稍后重试或检查配置。",
+                    "calls_attempted": error.calls_attempted,
+                    "requested_count": payload.count,
+                },
+            ) from error
+        except adapters.ModelRequestError:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail={
+                    "code": "model_unavailable",
+                    "message": "模型供应商请求失败，请稍后重试或检查配置。",
+                },
+            ) from None
+        return {
+            "chapter_id": result.chapter.id,
+            "batch_id": result.batch_id,
+            "source_revision": result.source_revision,
+            "requested_count": result.requested_count,
+            "calls_made": result.calls_made,
+            "provider_name": result.provider_name,
+            "batch_fingerprint": result.batch_fingerprint,
+            "warnings": list(result.warnings),
+            "candidates": [
+                {
+                    **asdict(candidate),
+                    "index_in_batch": context.index_in_batch,
+                    "metrics": metrics_to_dict(metrics) if metrics is not None else None,
+                }
+                for candidate, context, metrics in result.candidates
+            ],
+        }
+
+    @app.get("/api/chapters/{chapter_id}/candidates")
+    def list_chapter_candidates(chapter_id: str) -> list[dict[str, Any]]:
+        try:
+            repository.get_chapter(chapter_id)
+        except RepositoryNotFoundError:
+            raise _not_found("chapter", chapter_id) from None
+        return [
+            {
+                "candidate": asdict(item.candidate),
+                "context": _context_payload(item.context)
+                if item.context is not None
+                else None,
+                "metrics": metrics_to_dict(item.metrics) if item.metrics is not None else None,
+            }
+            for item in repository.list_candidates(chapter_id)
+        ]
+
+    @app.post("/api/candidates/{candidate_id}/reject")
+    def reject_candidate(candidate_id: str) -> dict[str, Any]:
+        try:
+            candidate = repository.reject_candidate(candidate_id)
+        except RepositoryNotFoundError:
+            raise _not_found("candidate", candidate_id) from None
+        except StaleCandidateStatusError as error:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "candidate_not_pending",
+                    "candidate_id": error.candidate_id,
+                    "status": error.status,
+                },
+            ) from error
+        return asdict(candidate)
 
     @app.post(
         "/api/projects/{project_id}/blueprint-candidates",
