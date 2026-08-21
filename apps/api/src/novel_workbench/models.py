@@ -131,6 +131,11 @@ class StateCandidate:
     status: str
     created_at: str
     accepted_at: str | None
+    # Stable fingerprint of every Canon chapter revision up to (and including)
+    # the source chapter — the full dependency the extracted state was derived
+    # from. ``None`` marks a legacy row that predates fingerprinting and must
+    # never be treated as fresh.
+    canon_fingerprint: tuple[tuple[str, int], ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -145,6 +150,7 @@ class AppliedState:
     source_commit_id: str | None
     created_at: str
     updated_at: str
+    canon_fingerprint: tuple[tuple[str, int], ...] | None = None
 
 
 @dataclass(frozen=True)

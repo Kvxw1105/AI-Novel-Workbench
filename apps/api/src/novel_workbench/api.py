@@ -23,7 +23,11 @@ from .service import (
     StaleBlueprintCandidateError,
     StaleCandidateError,
 )
-from .state_service import StateCandidateStateError, StateService
+from .state_service import (
+    StateCandidateStateError,
+    StateService,
+    StaleStateCandidateError,
+)
 
 
 def _not_found(resource: str, resource_id: str) -> HTTPException:
@@ -70,22 +74,26 @@ def _stale_state_candidate(error: StateCandidateStateError) -> HTTPException:
     )
 
 
+def _stale_state_canon(error: StaleStateCandidateError) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail={
+            "code": "state_candidate_stale",
+            "candidate_id": error.candidate_id,
+        },
+    )
+
+
 def _applied_state_payload(
-    repository: NovelRepository, applied: AppliedState
+    state_service: StateService, applied: AppliedState
 ) -> dict[str, Any]:
     """Serialize an applied state with a computed ``stale`` flag.
 
-    ``stale`` mirrors the service's staleness check: true when the source
-    chapter is missing (read as stale) or its revision no longer matches the
-    revision the state was derived from.
+    ``stale`` mirrors the service's staleness check against the stored
+    canonical fingerprint: true when any chapter the state inherits from has
+    moved since it was applied (or when the row predates fingerprinting).
     """
-    stale = True
-    try:
-        chapter = repository.get_chapter(applied.source_chapter_id)
-        stale = chapter.revision != applied.source_chapter_revision
-    except RepositoryNotFoundError:
-        stale = True
-    return {**asdict(applied), "stale": stale}
+    return {**asdict(applied), "stale": state_service.applied_state_is_stale(applied)}
 
 
 # starlette renamed the 422 constant to HTTP_422_UNPROCESSABLE_CONTENT in
@@ -344,11 +352,15 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
             result = state_service.accept_state_candidate(state_candidate_id)
         except RepositoryNotFoundError:
             raise _not_found("state_candidate", state_candidate_id) from None
+        except StaleStateCandidateError as error:
+            # The candidate's source Canon chapters moved after generation:
+            # refuse rather than baking inherited state onto changed canon.
+            raise _stale_state_canon(error) from error
         except StateCandidateStateError as error:
             raise _stale_state_candidate(error) from error
         return {
             "applied_state": _applied_state_payload(
-                repository, result.applied_state
+                state_service, result.applied_state
             ),
             "candidate": asdict(result.candidate),
         }
@@ -373,7 +385,7 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"code": "not_found", "resource": "applied_state"},
             )
-        return _applied_state_payload(repository, applied)
+        return _applied_state_payload(state_service, applied)
 
     return app
 

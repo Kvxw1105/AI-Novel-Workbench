@@ -71,6 +71,8 @@ def test_state_continuity_lifecycle(client):
     assert state_candidate["status"] == "pending"
     assert state_candidate["chapter_revision"] == 2
     assert state_candidate["source_commit_id"] == accepted["commit"]["id"]
+    # The candidate carries its canonical dependency fingerprint.
+    assert state_candidate["canon_fingerprint"] == [[chapter["id"], 2]]
 
     # Nothing applied yet.
     missing = client.get(f"/api/projects/{project['id']}/applied-state")
@@ -96,6 +98,7 @@ def test_state_continuity_lifecycle(client):
     assert applied["source_chapter_id"] == chapter["id"]
     assert applied["source_commit_id"] == state_candidate["source_commit_id"]
     assert payload["candidate"]["status"] == "accepted"
+    assert applied["canon_fingerprint"] == [[chapter["id"], 2]]
 
     # Editing the source chapter makes the applied state stale.
     patch_chapter(client, chapter["id"], "新正文内容。", 2)
@@ -160,8 +163,21 @@ def test_applied_state_and_candidates_survive_restart(tmp_path: Path):
     assert reloaded.status_code == 200
     assert reloaded.json()["version"] == 1
     assert reloaded.json()["stale"] is False
+    assert reloaded.json()["canon_fingerprint"] is not None
     assert reloaded_list.status_code == 200
     assert [item["id"] for item in reloaded_list.json()] == [state_candidate["id"]]
+
+    # Editing the source chapter after the restart still marks it stale.
+    edited_after_restart = patch_chapter(
+        restarted_client,
+        project["chapters"][0]["id"],
+        "重启后的改写。",
+        2,
+    )
+    assert edited_after_restart["revision"] == 3
+    read = restarted_client.get(f"/api/projects/{project['id']}/applied-state")
+    assert read.status_code == 200
+    assert read.json()["stale"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -234,3 +250,83 @@ def test_reject_state_candidate_leaves_applied_absent(client):
     assert again.status_code == 409
     assert again.json()["detail"]["code"] == "state_candidate_not_pending"
     assert again.json()["detail"]["status"] == "rejected"
+
+
+# ---------------------------------------------------------------------------
+# Transitive staleness across chapters（编辑更早章节）
+# ---------------------------------------------------------------------------
+
+
+def test_transitive_stale_blocks_apply_and_context(client):
+    project = create_project(client)
+    chapter_one = project["chapters"][0]
+
+    # Chapter one: canon → accept → apply its state.
+    patch_chapter(client, chapter_one["id"], "第一章的正文。", 0)
+    first = accept_chapter_candidate(client, chapter_one["id"])
+    accepted_one = client.post(
+        f"/api/state-candidates/{first['state_candidate']['id']}/accept"
+    )
+    assert accepted_one.status_code == 200
+
+    # Chapter two: canon → accept → apply its state (depends on chapter one).
+    chapter_two = client.post(
+        f"/api/projects/{project['id']}/chapters"
+    ).json()
+    patch_chapter(client, chapter_two["id"], "第二章的正文。", 0)
+    second = accept_chapter_candidate(client, chapter_two["id"])
+    applied_two = client.post(
+        f"/api/state-candidates/{second['state_candidate']['id']}/accept"
+    )
+    assert applied_two.status_code == 200
+    fresh = client.get(f"/api/projects/{project['id']}/applied-state").json()
+    assert fresh["stale"] is False
+    assert fresh["canon_fingerprint"] == [
+        [chapter_one["id"], 2],
+        [chapter_two["id"], 2],
+    ]
+
+    # Snapshot a pending candidate for chapter two while Canon is unchanged.
+    pending = client.post(f"/api/chapters/{chapter_two['id']}/state-candidates")
+    assert pending.status_code == 201
+    pending_id = pending.json()["id"]
+
+    # Editing chapter one — earlier than the source chapter — transitively
+    # invalidates the applied state and the pending candidate.
+    patch_chapter(client, chapter_one["id"], "改写第一章。", 2)
+    read = client.get(f"/api/projects/{project['id']}/applied-state").json()
+    assert read["stale"] is True
+
+    refused = client.post(f"/api/state-candidates/{pending_id}/accept")
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["code"] == "state_candidate_stale"
+    assert refused.json()["detail"]["candidate_id"] == pending_id
+    candidates = client.get(f"/api/projects/{project['id']}/state-candidates").json()
+    assert candidates[0]["status"] == "pending"
+
+    # The stale state must not leak into the next chapter's context, while the
+    # raw previous-chapter excerpt (current Canon) still does.
+    chapter_three = client.post(
+        f"/api/projects/{project['id']}/chapters"
+    ).json()
+    generated = client.post(
+        f"/api/chapters/{chapter_three['id']}/candidates",
+        json={"instruction": "推进未知威胁"},
+    )
+    assert generated.status_code == 201
+    instruction = generated.json()["instruction"]
+    # Chapter two's canon embeds an older 叙事状态 v1 header from its own
+    # generation prompt, so the assertion targets the current applied version
+    # (v2): if the stale state were injected, its v2 header would appear.
+    assert "【叙事状态】v2" not in instruction
+    assert "【前章摘要】第2章：" in instruction
+
+    # Regenerating against the edited Canon then applies cleanly.
+    regenerated = client.post(f"/api/chapters/{chapter_two['id']}/state-candidates")
+    assert regenerated.status_code == 201
+    applied = client.post(
+        f"/api/state-candidates/{regenerated.json()['id']}/accept"
+    )
+    assert applied.status_code == 200
+    assert applied.json()["applied_state"]["version"] == 3
+    assert applied.json()["applied_state"]["stale"] is False

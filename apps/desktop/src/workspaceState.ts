@@ -121,6 +121,24 @@ export async function createNextChapterFlow(
 }
 
 
+/** Switch to a chapter only after the current draft is flushed. Mirrors
+ *  createNextChapterFlow's flush-and-guard: a failed save (network, stale
+ *  revision, exception, ...) aborts before chapterSelected, so the current
+ *  chapter keeps its unsaved draft and dirty flag and the switch never
+ *  happens; only a successful flush (or a clean draft) moves on. */
+export async function switchChapterFlow(
+  chapterId: string,
+  dirty: boolean,
+  save: () => Promise<Chapter | null>,
+  dispatch: (action: WorkspaceAction) => void,
+): Promise<Chapter | null> {
+  const flushed = await flushDirtyDraft(dirty, save)
+  if (dirty && !flushed) return null
+  dispatch({ type: 'chapterSelected', chapterId })
+  return flushed
+}
+
+
 
 function withChapter(project: Project, chapter: Chapter): Project {
   return {
@@ -424,19 +442,25 @@ export function workspaceReducer(
 }
 
 
-/** A narrative state is stale when its source chapter no longer exists or
- *  has moved past the revision the state was extracted from. A missing
- *  applied state is never stale. */
+/** A narrative state is stale when the stored canonical fingerprint — every
+ *  chapter revision up to and including the source chapter, which the
+ *  extracted facts were derived from — no longer matches the project's
+ *  current Canon. Editing any earlier chapter therefore makes the state
+ *  stale. Applied states without a fingerprint (legacy rows) are never
+ *  treated as fresh. A missing applied state is never stale. */
 export function isAppliedStateStale(
   applied: AppliedState | null,
   project: Project | null,
 ): boolean {
   if (!applied) return false
-  const sourceChapter = project?.chapters.find(
-    chapter => chapter.id === applied.source_chapter_id,
+  const fingerprint = applied.canon_fingerprint
+  if (!fingerprint) return true
+  const current = new Map<string, number>(
+    (project?.chapters ?? []).map(chapter => [chapter.id, chapter.revision]),
   )
-  if (!sourceChapter) return true
-  return sourceChapter.revision !== applied.source_chapter_revision
+  return fingerprint.some(
+    ([chapterId, revision]) => current.get(chapterId) !== revision,
+  )
 }
 
 

@@ -137,6 +137,14 @@ def _blueprint_from_row(row: sqlite3.Row) -> Blueprint:
     )
 
 
+def _fingerprint_from_json(raw: str | None) -> tuple[tuple[str, int], ...] | None:
+    """Parse a stored canon fingerprint; ``None`` marks a legacy row that
+    predates fingerprinting and must never be treated as fresh."""
+    if raw is None:
+        return None
+    return tuple((item[0], int(item[1])) for item in json.loads(raw))
+
+
 def _state_candidate_from_row(row: sqlite3.Row) -> StateCandidate:
     return StateCandidate(
         id=row["id"],
@@ -148,6 +156,7 @@ def _state_candidate_from_row(row: sqlite3.Row) -> StateCandidate:
         status=row["status"],
         created_at=row["created_at"],
         accepted_at=row["accepted_at"],
+        canon_fingerprint=_fingerprint_from_json(row["canon_fingerprint_json"]),
     )
 
 
@@ -163,7 +172,21 @@ def _applied_state_from_row(row: sqlite3.Row) -> AppliedState:
         source_commit_id=row["source_commit_id"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
+        canon_fingerprint=_fingerprint_from_json(row["canon_fingerprint_json"]),
     )
+
+
+def _chapter_revisions(
+    connection: sqlite3.Connection, project_id: str
+) -> dict[str, int]:
+    """Map of chapter id → current revision for a project's whole Canon."""
+    return {
+        row["id"]: row["revision"]
+        for row in connection.execute(
+            "SELECT id, revision FROM chapters WHERE project_id = ?",
+            (project_id,),
+        )
+    }
 
 
 class NovelRepository:
@@ -735,6 +758,11 @@ class NovelRepository:
         The project must exist, checked inside the same transaction as the
         insert. ``source_commit_id`` is kept as an audit reference without a
         foreign key, mirroring ``blueprints.candidate_id``.
+
+        The candidate also captures its canonical dependency fingerprint: the
+        id/revision of every chapter up to (and including) the source chapter.
+        Because extraction inherits facts from earlier chapters, editing any
+        of those chapters later must mark this candidate stale.
         """
         candidate_id = str(uuid4())
         now = _now()
@@ -744,12 +772,28 @@ class NovelRepository:
             ).fetchone()
             if project_row is None:
                 raise RepositoryNotFoundError(f"project {project_id} was not found")
+            chapter_row = connection.execute(
+                "SELECT number FROM chapters WHERE id = ?", (chapter_id,)
+            ).fetchone()
+            if chapter_row is None:
+                raise RepositoryNotFoundError(f"chapter {chapter_id} was not found")
+            fingerprint = [
+                [row["id"], row["revision"]]
+                for row in connection.execute(
+                    """
+                    SELECT id, revision FROM chapters
+                    WHERE project_id = ? AND number <= ?
+                    ORDER BY number
+                    """,
+                    (project_id, chapter_row["number"]),
+                )
+            ]
             connection.execute(
                 """
                 INSERT INTO state_candidates
                     (id, project_id, chapter_id, chapter_revision, source_commit_id,
-                     state_json, status, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+                     state_json, status, created_at, canon_fingerprint_json)
+                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
                 """,
                 (
                     candidate_id,
@@ -759,6 +803,7 @@ class NovelRepository:
                     source_commit_id,
                     json.dumps(state, ensure_ascii=False),
                     now,
+                    json.dumps(fingerprint),
                 ),
             )
         return self.get_state_candidate(candidate_id)
@@ -838,8 +883,16 @@ class NovelRepository:
         row. The first application stores ``version = 1``; later applications
         bump ``version`` and replace the payload while keeping the original
         ``created_at``.
+
+        Before applying, the candidate's canonical dependency fingerprint is
+        re-checked against the project's current Canon inside the same write
+        transaction. If any earlier chapter has moved since the candidate was
+        generated, the accept is rejected with :class:`StaleStateCandidateError`
+        (409 upstream) and the transaction rolls back, so the candidate stays
+        pending. Candidates without a fingerprint (legacy rows) are never
+        accepted silently as fresh.
         """
-        from .state_service import StateCandidateStateError
+        from .state_service import StateCandidateStateError, StaleStateCandidateError
 
         applied_id = str(uuid4())
         now = _now()
@@ -854,6 +907,16 @@ class NovelRepository:
             candidate = _state_candidate_from_row(row)
             if candidate.status != "pending":
                 raise StateCandidateStateError(candidate.id, candidate.status)
+            if candidate.canon_fingerprint is None:
+                # No dependency fingerprint (legacy row): nothing proves this
+                # candidate still matches Canon, so refuse conservatively.
+                raise StaleStateCandidateError(candidate.id)
+            current = _chapter_revisions(connection, candidate.project_id)
+            if any(
+                current.get(chapter_id) != revision
+                for chapter_id, revision in candidate.canon_fingerprint
+            ):
+                raise StaleStateCandidateError(candidate.id)
             updated = connection.execute(
                 """
                 UPDATE state_candidates SET status = 'accepted', accepted_at = ?
@@ -862,22 +925,22 @@ class NovelRepository:
                 (now, candidate.id),
             )
             if updated.rowcount == 0:  # pragma: no cover - defensive
-                current = connection.execute(
+                current_row = connection.execute(
                     "SELECT status FROM state_candidates WHERE id = ?",
                     (candidate.id,),
                 ).fetchone()
-                if current is None:
+                if current_row is None:
                     raise RepositoryNotFoundError(
                         f"state candidate {candidate_id} was not found"
                     )
-                raise StateCandidateStateError(candidate.id, current["status"])
+                raise StateCandidateStateError(candidate.id, current_row["status"])
             connection.execute(
                 """
                 INSERT INTO applied_states
                     (id, project_id, version, state_json, source_candidate_id,
                      source_chapter_id, source_chapter_revision, source_commit_id,
-                     created_at, updated_at)
-                VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
+                     created_at, updated_at, canon_fingerprint_json)
+                VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(project_id) DO UPDATE SET
                     version = version + 1,
                     state_json = excluded.state_json,
@@ -885,7 +948,8 @@ class NovelRepository:
                     source_chapter_id = excluded.source_chapter_id,
                     source_chapter_revision = excluded.source_chapter_revision,
                     source_commit_id = excluded.source_commit_id,
-                    updated_at = excluded.updated_at
+                    updated_at = excluded.updated_at,
+                    canon_fingerprint_json = excluded.canon_fingerprint_json
                 """,
                 (
                     applied_id,
@@ -897,6 +961,9 @@ class NovelRepository:
                     candidate.source_commit_id,
                     now,
                     now,
+                    json.dumps(
+                        [list(item) for item in candidate.canon_fingerprint]
+                    ),
                 ),
             )
             connection.execute(

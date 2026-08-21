@@ -99,7 +99,8 @@ CREATE TABLE IF NOT EXISTS state_candidates (
     state_json TEXT NOT NULL,
     status TEXT NOT NULL CHECK(status IN ('pending', 'accepted', 'rejected')),
     created_at TEXT NOT NULL,
-    accepted_at TEXT
+    accepted_at TEXT,
+    canon_fingerprint_json TEXT
 );
 
 CREATE TABLE IF NOT EXISTS applied_states (
@@ -112,7 +113,8 @@ CREATE TABLE IF NOT EXISTS applied_states (
     source_chapter_revision INTEGER NOT NULL,
     source_commit_id TEXT,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    canon_fingerprint_json TEXT
 );
 """
 
@@ -152,3 +154,23 @@ class Database:
     def _initialize(self) -> None:
         with self.connect() as connection:
             connection.executescript(SCHEMA)
+            self._add_canon_fingerprint_columns(connection)
+
+    @staticmethod
+    def _add_canon_fingerprint_columns(connection: sqlite3.Connection) -> None:
+        """Additive migration for the canonical fingerprint columns.
+
+        ``CREATE TABLE IF NOT EXISTS`` never alters tables that already exist,
+        so a database created before the narrative-state fingerprint existed
+        must gain the column here. Rows that predate the column keep a NULL
+        fingerprint, which upper layers treat conservatively (never fresh).
+        """
+        for table in ("state_candidates", "applied_states"):
+            columns = {
+                row[1]
+                for row in connection.execute(f"PRAGMA table_info({table})")
+            }
+            if "canon_fingerprint_json" not in columns:
+                connection.execute(
+                    f"ALTER TABLE {table} ADD COLUMN canon_fingerprint_json TEXT"
+                )
