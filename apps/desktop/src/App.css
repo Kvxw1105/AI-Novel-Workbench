@@ -73,3 +73,25 @@
 .blueprint-plans li{position:relative;padding:7px 0 7px 26px;border-top:1px solid var(--line);font:11px/1.7 'Noto Serif SC'}
 .blueprint-plans li:before{counter-increment:plan;content:counter(plan);position:absolute;left:0;top:8px;width:18px;height:18px;display:grid;place-items:center;color:var(--accent);border:1px solid color-mix(in srgb,var(--accent) 45%,transparent);font:italic 10px serif}
 .blueprint-badge{color:var(--accent)!important;border-color:color-mix(in srgb,var(--accent) 45%,transparent)!important;background:color-mix(in srgb,var(--accent) 8%,transparent)!important;font-weight:700}
+
+/* Narrative state dialog */
+.state-stale-note{color:var(--accent)!important;background:color-mix(in srgb,var(--accent) 9%,transparent)!important;border-color:color-mix(in srgb,var(--accent) 45%,transparent)!important}
+.state-badge-stale{color:var(--accent)!important;border-color:color-mix(in srgb,var(--accent) 45%,transparent)!important;background:color-mix(in srgb,var(--accent) 8%,transparent)!important;font-weight:700}
+.nav-warn-dot{background:var(--accent)!important}
+.state-summary{padding:12px;margin-top:16px;border:1px solid var(--line);background:rgba(130,126,110,.06)}
+.state-summary-head{display:flex;justify-content:space-between;align-items:baseline;color:var(--muted);font-size:8px;letter-spacing:.12em}
+.state-summary-head small{letter-spacing:0;color:var(--jade)}
+.state-category{display:grid;grid-template-columns:56px 1fr;gap:10px;align-items:baseline;padding:7px 0;border-top:1px solid var(--line);font:9px 'Noto Serif SC'}
+.state-category>b{color:var(--accent);font:700 9px sans-serif;letter-spacing:.1em}
+.state-chips{display:flex;flex-wrap:wrap;gap:5px;line-height:1.6}
+.state-chips i{font-style:normal;padding:4px 7px;background:color-mix(in srgb,var(--paper) 78%,white);border:1px solid var(--line);font-size:9px}
+.state-muted{color:var(--muted);font-size:9px}
+.state-diff-list{display:flex;flex-direction:column;gap:4px;font-size:9px;line-height:1.7}
+.state-diff-list i{font-style:normal}
+.state-diff-list i.plus{color:#8bb696}
+.state-diff-list i.minus{color:var(--accent)}
+.state-char-row{display:grid;grid-template-columns:84px minmax(0,1fr) 18px minmax(0,1fr);gap:8px;align-items:baseline;padding:8px 0;border-top:1px solid var(--line);font:10px 'Noto Serif SC'}
+.state-char-row b{font-weight:600}
+.state-char-arrow{color:var(--accent);text-align:center;font-style:normal}
+.state-char-before{color:var(--muted);font-size:9px}
+.state-char-after{color:var(--ink);font-size:9px}
