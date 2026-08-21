@@ -4,7 +4,7 @@ import re
 from typing import Any
 
 from .models import AppliedState, Chapter, StateAcceptResult, StateCandidate
-from .repository import NovelRepository, RepositoryNotFoundError
+from .repository import NovelRepository
 
 DEFAULT_CHARACTER_REGISTRY = ("沈砚", "林见鹿", "周循")
 
@@ -36,6 +36,19 @@ class StateCandidateStateError(RuntimeError):
         super().__init__(
             f"state candidate {candidate_id} is already {status}; only "
             "pending candidates can be accepted or rejected"
+        )
+
+
+class StaleStateCandidateError(RuntimeError):
+    """The candidate's canonical dependency fingerprint no longer matches the
+    project's current Canon (an earlier chapter was edited after generation);
+    applying it would bake inherited state on top of changed canon."""
+
+    def __init__(self, candidate_id: str) -> None:
+        self.candidate_id = candidate_id
+        super().__init__(
+            f"state candidate {candidate_id} is stale: its source Canon "
+            "chapters were edited since it was generated"
         )
 
 
@@ -249,12 +262,28 @@ class StateService:
         return self.repository.get_applied_state(project_id)
 
     def _state_is_stale(self, applied: AppliedState) -> bool:
-        """True when the applied state no longer matches its source chapter."""
-        try:
-            chapter = self.repository.get_chapter(applied.source_chapter_id)
-        except RepositoryNotFoundError:
+        """True when the applied state no longer matches its Canon dependency.
+
+        The comparison uses the stored canonical fingerprint (every chapter
+        revision up to and including the source chapter). Editing any earlier
+        chapter therefore makes the state stale — the extracted facts inherited
+        from it are no longer the current truth. Applied states without a
+        fingerprint (legacy rows) are conservatively treated as stale.
+        """
+        if applied.canon_fingerprint is None:
             return True
-        return chapter.revision != applied.source_chapter_revision
+        project = self.repository.get_project(applied.project_id)
+        if project is None:
+            return True
+        current = {chapter.id: chapter.revision for chapter in project.chapters}
+        return any(
+            current.get(chapter_id) != revision
+            for chapter_id, revision in applied.canon_fingerprint
+        )
+
+    def applied_state_is_stale(self, applied: AppliedState) -> bool:
+        """Public read-side staleness check used by the API layer."""
+        return self._state_is_stale(applied)
 
     def _render_narrative_state(self, applied: AppliedState) -> str:
         source_chapter = self.repository.get_chapter(applied.source_chapter_id)

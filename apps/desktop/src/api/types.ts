@@ -86,6 +86,9 @@ export type StateCandidate = {
   status: CandidateStatus
   created_at: string
   accepted_at: string | null
+  /** Every Canon chapter revision up to (and including) the source chapter
+   *  the state was derived from; null marks a legacy pre-fingerprint row. */
+  canon_fingerprint: Array<[string, number]> | null
 }
 
 export type AppliedState = {
@@ -100,6 +103,8 @@ export type AppliedState = {
   created_at: string
   updated_at: string
   stale: boolean
+  /** Same canonical dependency fingerprint as the applied candidate. */
+  canon_fingerprint: Array<[string, number]> | null
 }
 
 export type StateAcceptResult = {

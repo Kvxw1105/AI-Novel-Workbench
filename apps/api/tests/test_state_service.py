@@ -498,3 +498,150 @@ def test_applied_and_candidates_survive_repository_restart(tmp_path):
     assert len(reloaded_candidates) == 1
     assert reloaded_candidates[0].id == result.state_candidate.id
     assert reloaded_candidates[0].status == "accepted"
+
+
+# ---------------------------------------------------------------------------
+# Canonical dependency fingerprint（传递性 stale）
+# ---------------------------------------------------------------------------
+
+
+def test_state_rows_carry_stable_canon_fingerprint(repository):
+    state_service = make_state_service(repository)
+    service = make_creation_service(repository, state_service)
+    project = make_project(repository)
+    chapter_one = project.chapters[0]
+
+    candidate = service.generate_candidate(chapter_one.id, "推进未知威胁")
+    result = service.accept_candidate(candidate.id)
+    assert result.state_candidate.canon_fingerprint == ((chapter_one.id, 1),)
+
+    state_service.accept_state_candidate(result.state_candidate.id)
+    applied = state_service.get_applied_state(project.id)
+    assert applied is not None
+    assert applied.canon_fingerprint == ((chapter_one.id, 1),)
+
+    # Chapter two's state depends on chapter one too: the fingerprint carries
+    # every Canon chapter up to the source chapter, not just the source one.
+    chapter_two = repository.create_chapter(project.id)
+    second = service.generate_candidate(chapter_two.id, "推进未知威胁")
+    two_result = service.accept_candidate(second.id)
+    assert two_result.state_candidate.canon_fingerprint == (
+        (chapter_one.id, 1),
+        (chapter_two.id, 1),
+    )
+    state_service.accept_state_candidate(two_result.state_candidate.id)
+    reloaded = state_service.get_applied_state(project.id)
+    assert reloaded is not None
+    assert reloaded.canon_fingerprint == ((chapter_one.id, 1), (chapter_two.id, 1))
+
+
+def test_transitive_stale_after_editing_earlier_chapter(repository):
+    from novel_workbench.state_service import StaleStateCandidateError
+
+    state_service = make_state_service(repository)
+    service = make_creation_service(repository, state_service)
+    project = make_project(repository)
+    chapter_one = project.chapters[0]
+
+    first = service.generate_candidate(chapter_one.id, "推进未知威胁")
+    one_result = service.accept_candidate(first.id)
+    state_service.accept_state_candidate(one_result.state_candidate.id)
+
+    chapter_two = repository.create_chapter(project.id)
+    second = service.generate_candidate(chapter_two.id, "推进未知威胁")
+    two_result = service.accept_candidate(second.id)
+    state_service.accept_state_candidate(two_result.state_candidate.id)
+
+    # A pending snapshot of chapter two, generated while Canon is unchanged.
+    pending = state_service.generate_candidate_for_chapter(chapter_two.id)
+    assert pending.status == "pending"
+
+    # Editing chapter one — *earlier* than the state's source chapter — makes
+    # every dependent state transitively stale.
+    repository.update_chapter(
+        chapter_one.id,
+        title="雾港来信",
+        canon_text="作者改写第一章",
+        expected_revision=1,
+    )
+    chapter_three = repository.create_chapter(project.id)
+
+    applied = state_service.get_applied_state(project.id)
+    assert applied is not None
+    assert state_service.applied_state_is_stale(applied) is True
+
+    # The stale state must not enter the next chapter's context; the raw
+    # previous-chapter excerpt stays (it is current Canon, not derived state).
+    # Note: chapter two's canon predates the edit and embeds an older
+    # 叙事状态 v1 header from its own generation prompt, so the assertion is
+    # on the *current* applied version (v2), which must not be injected.
+    context = state_service.build_continuity_context(chapter=chapter_three)
+    assert "【叙事状态】v2" not in context
+    assert "【前章摘要】第2章：" in context
+
+    # Applying a candidate whose fingerprint predates the edit is refused and
+    # the candidate remains pending (rollback, zero pollution).
+    with pytest.raises(StaleStateCandidateError) as caught:
+        state_service.accept_state_candidate(pending.id)
+    assert caught.value.candidate_id == pending.id
+    assert state_service.list_state_candidates(project.id)[0].status == "pending"
+
+
+def test_transitive_state_is_fresh_when_canon_unchanged(repository):
+    state_service = make_state_service(repository)
+    service = make_creation_service(repository, state_service)
+    project = make_project(repository)
+    chapter_one = project.chapters[0]
+
+    first = service.generate_candidate(chapter_one.id, "推进未知威胁")
+    one_result = service.accept_candidate(first.id)
+    state_service.accept_state_candidate(one_result.state_candidate.id)
+
+    chapter_two = repository.create_chapter(project.id)
+    second = service.generate_candidate(chapter_two.id, "推进未知威胁")
+    two_result = service.accept_candidate(second.id)
+    state_service.accept_state_candidate(two_result.state_candidate.id)
+
+    # Nothing changed: the chapter-two state stays fresh, its snapshot is
+    # accepted, and the applied state advances to version 3.
+    pending = state_service.generate_candidate_for_chapter(chapter_two.id)
+    applied = state_service.get_applied_state(project.id)
+    assert applied is not None
+    assert state_service.applied_state_is_stale(applied) is False
+
+    accepted = state_service.accept_state_candidate(pending.id)
+    assert accepted.applied_state.version == 3
+    assert state_service.applied_state_is_stale(accepted.applied_state) is False
+
+
+def test_fingerprint_survives_restart_and_stays_authoritative(tmp_path):
+    from novel_workbench.repository import NovelRepository
+
+    database_path = tmp_path / "state-restart.db"
+    first_repo = NovelRepository(database_path)
+    state_service = make_state_service(first_repo)
+    service = make_creation_service(first_repo, state_service)
+    project = make_project(first_repo)
+    chapter = project.chapters[0]
+
+    candidate = service.generate_candidate(chapter.id, "推进未知威胁")
+    result = service.accept_candidate(candidate.id)
+    applied_first = state_service.accept_state_candidate(
+        result.state_candidate.id
+    ).applied_state
+
+    # Restart: the stored fingerprint is restored with the state, and the
+    # freshness decision over the untouched database is unchanged.
+    second_repo = NovelRepository(database_path)
+    reloaded = second_repo.get_applied_state(project.id)
+    assert reloaded is not None
+    assert reloaded.canon_fingerprint == applied_first.canon_fingerprint
+    restarted_service = make_state_service(second_repo)
+    assert restarted_service.applied_state_is_stale(reloaded) is False
+
+    # After the restart, editing the source chapter still marks it stale.
+    second_repo.update_chapter(
+        chapter.id, title="雾港来信", canon_text="改写", expected_revision=1
+    )
+    edited_back = restarted_service.get_applied_state(project.id)
+    assert restarted_service.applied_state_is_stale(edited_back) is True

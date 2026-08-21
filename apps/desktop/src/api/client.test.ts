@@ -439,4 +439,24 @@ describe('local creation API client', () => {
       detail: { code: 'state_candidate_not_pending' },
     })
   })
+
+  it('maps a transitively stale state candidate to a 409 ApiError', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({
+        detail: { code: 'state_candidate_stale', candidate_id: 'state-candidate-1' },
+      }), {
+        status: 409,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    const request = client.acceptStateCandidate('state-candidate-1')
+
+    await expect(request).rejects.toBeInstanceOf(ApiError)
+    await expect(request).rejects.toMatchObject({
+      status: 409,
+      detail: { code: 'state_candidate_stale' },
+    })
+  })
 })

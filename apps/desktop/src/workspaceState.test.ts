@@ -18,6 +18,7 @@ import {
   diffNarrativeState,
   initialWorkspaceState,
   isAppliedStateStale,
+  switchChapterFlow,
   workspaceReducer,
 } from './workspaceState'
 
@@ -677,6 +678,7 @@ describe('workspace state', () => {
       status: 'pending',
       created_at: '2026-08-10T00:01:00Z',
       accepted_at: null,
+      canon_fingerprint: [['chapter-1', 3]],
     }
 
     const appliedState: AppliedState = {
@@ -691,6 +693,7 @@ describe('workspace state', () => {
       created_at: '2026-08-10T00:02:00Z',
       updated_at: '2026-08-10T00:02:00Z',
       stale: false,
+      canon_fingerprint: [['chapter-1', 3]],
     }
 
     function openProject(): WorkspaceState {
@@ -972,26 +975,33 @@ describe('workspace state', () => {
       expect(reselected.stateBusy).toBe(false)
     })
 
-    it('detects whether the applied state is stale', () => {
+    it('detects whether the applied state is stale via its canon fingerprint', () => {
       expect(isAppliedStateStale(null, project)).toBe(false)
 
+      const revision = project.chapters[0].revision
       const matching: AppliedState = {
         ...appliedState,
-        source_chapter_revision: project.chapters[0].revision,
+        canon_fingerprint: [['chapter-1', revision]],
       }
       expect(isAppliedStateStale(matching, project)).toBe(false)
 
+      // An earlier chapter edit moves the fingerprint: state is stale even
+      // though the source chapter itself is untouched (transitive staleness).
       const mismatched: AppliedState = {
         ...appliedState,
-        source_chapter_revision: project.chapters[0].revision + 1,
+        canon_fingerprint: [['chapter-1', revision + 1]],
       }
       expect(isAppliedStateStale(mismatched, project)).toBe(true)
 
       const missingChapter: AppliedState = {
         ...appliedState,
-        source_chapter_id: 'chapter-missing',
+        canon_fingerprint: [['chapter-missing', 1]],
       }
       expect(isAppliedStateStale(missingChapter, project)).toBe(true)
+
+      // A legacy applied state without a fingerprint is never silently fresh.
+      const legacy: AppliedState = { ...appliedState, canon_fingerprint: null }
+      expect(isAppliedStateStale(legacy, project)).toBe(true)
     })
 
     it('diffs character knowledge by name and set-differences the lists', () => {
@@ -1042,6 +1052,108 @@ describe('workspace state', () => {
       expect(diff.addedPlotThreads).toEqual(['调查船的失踪'])
       expect(diff.addedForeshadows).toEqual(['预感风暴将至'])
       expect(diff.removedWorldFacts).toEqual([])
+      expect(diff.removedPlotThreads).toEqual([])
+      expect(diff.removedForeshadows).toEqual([])
+    })
+  })
+
+  describe('switch chapter flow', () => {
+    const chapterTwo: Chapter = {
+      id: 'chapter-2',
+      project_id: 'project-1',
+      number: 2,
+      title: '第二章',
+      canon_text: '',
+      revision: 0,
+      created_at: '2026-08-10T00:10:00Z',
+      updated_at: '2026-08-10T00:10:00Z',
+    }
+
+    it('switches immediately when the draft is clean', async () => {
+      const events: string[] = []
+      const result = await switchChapterFlow(
+        'chapter-2',
+        false,
+        async () => { events.push('save'); return null },
+        action => { events.push(`dispatch:${action.type}`) },
+      )
+      expect(events).toEqual(['dispatch:chapterSelected'])
+      expect(result).toBeNull()
+    })
+
+    it('flushes the dirty draft, then switches on success', async () => {
+      const events: string[] = []
+      const saved: Chapter = { ...project.chapters[0], canon_text: '保存的正文', revision: 3 }
+      const result = await switchChapterFlow(
+        'chapter-2',
+        true,
+        async () => { events.push('save'); return saved },
+        action => { events.push(`dispatch:${action.type}`) },
+      )
+      expect(events).toEqual(['save', 'dispatch:chapterSelected'])
+      expect(result).toEqual(saved)
+    })
+
+    it('aborts the switch when the flush fails: no dispatch, draft survives', async () => {
+      const events: string[] = []
+      const result = await switchChapterFlow(
+        'chapter-2',
+        true,
+        async () => { events.push('save'); return null },
+        action => { events.push(`dispatch:${action.type}`) },
+      )
+      expect(events).toEqual(['save'])
+      expect(result).toBeNull()
+    })
+
+    it('never dispatches chapterSelected when the save throws', async () => {
+      const events: string[] = []
+      await expect(switchChapterFlow(
+        'chapter-2',
+        true,
+        async () => { events.push('save'); throw new TypeError('boom') },
+        action => { events.push(`dispatch:${action.type}`) },
+      )).rejects.toBeInstanceOf(TypeError)
+      expect(events).toEqual(['save'])
+    })
+
+    it('keeps a late save of the old chapter from painting onto the new one', () => {
+      const twoChapterProject: Project = {
+        ...project,
+        chapters: [project.chapters[0], chapterTwo],
+      }
+      const opened = workspaceReducer(initialWorkspaceState, {
+        type: 'projectSelected',
+        project: twoChapterProject,
+      })
+      const switched = workspaceReducer(opened, {
+        type: 'chapterSelected',
+        chapterId: 'chapter-2',
+      })
+      expect(switched.activeChapterId).toBe('chapter-2')
+      expect(switched.draftText).toBe('')
+
+      // A save response for chapter-1 (the chapter we left) arrives late:
+      // it updates the library copy only, never the current draft.
+      const lateSave: Chapter = {
+        ...project.chapters[0],
+        canon_text: '第一章的迟到保存',
+        revision: 3,
+        updated_at: '2026-08-10T00:20:00Z',
+      }
+      const afterLate = workspaceReducer(switched, {
+        type: 'chapterSaved',
+        chapter: lateSave,
+        savedText: '第一章的迟到保存',
+      })
+
+      expect(afterLate.activeChapterId).toBe('chapter-2')
+      expect(afterLate.draftText).toBe('')
+      // The active project view is untouched…
+      expect(afterLate.activeProject?.chapters[0].canon_text).toBe('作者正文')
+      // …while the library copy carries the late save of the old chapter.
+      const libraryCopy = afterLate.projects.find(project => project.id === 'project-1')
+      expect(libraryCopy?.chapters[0].canon_text).toBe('第一章的迟到保存')
     })
   })
 })

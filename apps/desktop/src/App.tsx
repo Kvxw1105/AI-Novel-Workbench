@@ -12,8 +12,8 @@ import type {
 } from './api/types'
 import {
   createNextChapterFlow,
-  flushDirtyDraft,
   initialWorkspaceState,
+  switchChapterFlow,
   workspaceReducer,
 } from './workspaceState'
 import BlueprintDialog from './BlueprintDialog'
@@ -186,10 +186,10 @@ function App() {
   }
 
   const switchChapter = useCallback(async (chapterId: string) => {
-    // Flush any unsaved edits to the current chapter before leaving it, so
-    // chapter A's in-flight work never gets painted onto chapter B.
-    await flushDirtyDraft(state.dirty, saveDraft)
-    dispatch({ type: 'chapterSelected', chapterId })
+    // Flush any unsaved edits to the current chapter before leaving it. The
+    // flow aborts on a failed save, so chapter A's in-flight draft is never
+    // lost and never gets painted onto chapter B.
+    await switchChapterFlow(chapterId, state.dirty, saveDraft, dispatch)
   }, [state.dirty, saveDraft])
 
   const createNextChapter = useCallback(async () => {
