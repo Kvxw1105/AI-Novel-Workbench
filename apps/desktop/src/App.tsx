@@ -10,8 +10,8 @@ import { ApiError, apiClient } from './api/client'
 import type { Blueprint, CandidateBatch, Chapter, Project, ProjectCreate } from './api/types'
 import {
   createNextChapterFlow,
-  flushDirtyDraft,
   initialWorkspaceState,
+  switchChapterFlow,
   workspaceReducer,
 } from './workspaceState'
 import BlueprintDialog from './BlueprintDialog'
@@ -213,9 +213,10 @@ function App() {
 
   const switchChapter = useCallback(async (chapterId: string) => {
     // Flush any unsaved edits to the current chapter before leaving it, so
-    // chapter A's in-flight work never gets painted onto chapter B.
-    await flushDirtyDraft(state.dirty, saveDraft)
-    dispatch({ type: 'chapterSelected', chapterId })
+    // chapter A's in-flight work never gets painted onto chapter B. A failed
+    // or stale save aborts the switch and keeps the current draft (see
+    // switchChapterFlow).
+    await switchChapterFlow(chapterId, state.dirty, saveDraft, dispatch)
   }, [state.dirty, saveDraft])
 
   const createNextChapter = useCallback(async () => {

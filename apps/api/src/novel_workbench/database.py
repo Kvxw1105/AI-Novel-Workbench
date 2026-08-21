@@ -93,6 +93,7 @@ CREATE TABLE IF NOT EXISTS blueprints (
 CREATE TABLE IF NOT EXISTS candidate_contexts (
     id TEXT PRIMARY KEY,
     candidate_id TEXT NOT NULL UNIQUE REFERENCES candidates(id) ON DELETE CASCADE,
+    run_id TEXT NOT NULL,
     batch_fingerprint TEXT NOT NULL,
     index_in_batch INTEGER NOT NULL,
     requested_count INTEGER NOT NULL,
@@ -111,6 +112,8 @@ CREATE TABLE IF NOT EXISTS candidate_metrics (
     overall_score REAL NOT NULL,
     is_heuristic INTEGER NOT NULL,
     disclaimer TEXT NOT NULL,
+    sampled INTEGER NOT NULL DEFAULT 0,
+    sampled_input_chars INTEGER NOT NULL DEFAULT 0,
     evaluated_at TEXT NOT NULL
 );
 """
@@ -151,3 +154,22 @@ class Database:
     def _initialize(self) -> None:
         with self.connect() as connection:
             connection.executescript(SCHEMA)
+            # Additive column backports. CREATE TABLE IF NOT EXISTS never
+            # alters tables that already exist, so a database created by an
+            # earlier build of this branch keeps working: each column is added
+            # once, and a second run is a no-op ("duplicate column name").
+            # New-column writes on old rows fall back to the DEFAULT (metrics)
+            # or NULL (run_id -> treated as a standalone candidate).
+            backports = (
+                "ALTER TABLE candidate_contexts ADD COLUMN run_id TEXT",
+                "ALTER TABLE candidate_metrics ADD COLUMN "
+                "sampled INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE candidate_metrics ADD COLUMN "
+                "sampled_input_chars INTEGER NOT NULL DEFAULT 0",
+            )
+            for statement in backports:
+                try:
+                    connection.execute(statement)
+                except sqlite3.OperationalError as error:
+                    if "duplicate column name" not in str(error):
+                        raise

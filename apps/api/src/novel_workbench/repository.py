@@ -90,6 +90,7 @@ def _candidate_from_row(row: sqlite3.Row) -> Candidate:
 def _candidate_context_from_row(row: sqlite3.Row) -> CandidateContext:
     return CandidateContext(
         candidate_id=row["candidate_id"],
+        run_id=row["run_id"] or "",
         batch_fingerprint=row["batch_fingerprint"],
         index_in_batch=row["index_in_batch"],
         requested_count=row["requested_count"],
@@ -109,6 +110,8 @@ def _candidate_metrics_from_row(row: sqlite3.Row) -> CandidateMetrics:
         overall_score=row["overall_score"],
         is_heuristic=bool(row["is_heuristic"]),
         disclaimer=row["disclaimer"],
+        sampled=bool(row["sampled"]),
+        sampled_input_chars=row["sampled_input_chars"],
         evaluated_at=row["evaluated_at"],
     )
 
@@ -362,6 +365,7 @@ class NovelRepository:
         self,
         *,
         candidate_id: str,
+        run_id: str,
         batch_fingerprint: str,
         index_in_batch: int,
         requested_count: int,
@@ -375,13 +379,14 @@ class NovelRepository:
             connection.execute(
                 """
                 INSERT INTO candidate_contexts
-                    (id, candidate_id, batch_fingerprint, index_in_batch,
+                    (id, candidate_id, run_id, batch_fingerprint, index_in_batch,
                      requested_count, provider_name, calls_made, instruction, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     context_id,
                     candidate_id,
+                    run_id,
                     batch_fingerprint,
                     index_in_batch,
                     requested_count,
@@ -393,6 +398,7 @@ class NovelRepository:
             )
         return CandidateContext(
             candidate_id=candidate_id,
+            run_id=run_id,
             batch_fingerprint=batch_fingerprint,
             index_in_batch=index_in_batch,
             requested_count=requested_count,
@@ -412,8 +418,9 @@ class NovelRepository:
                 """
                 INSERT INTO candidate_metrics
                     (id, candidate_id, evaluator_version, dimensions_json,
-                     issues_json, overall_score, is_heuristic, disclaimer, evaluated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     issues_json, overall_score, is_heuristic, disclaimer,
+                     sampled, sampled_input_chars, evaluated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     metrics_id,
@@ -424,6 +431,8 @@ class NovelRepository:
                     data["overall_score"],
                     int(data["is_heuristic"]),
                     data["disclaimer"],
+                    int(data["sampled"]),
+                    int(data["sampled_input_chars"]),
                     data["evaluated_at"],
                 ),
             )
@@ -457,6 +466,10 @@ class NovelRepository:
         * Newest generation first. The base order is SQLite ``rowid``
           descending, i.e. the true insertion order, which is monotonic by
           construction and independent of wall-clock resolution.
+        * Batch grouping uses the unique per-request ``run_id`` (persisted in
+          ``candidate_contexts``), never the content-addressed
+          ``batch_fingerprint``: two identical requests are two separate
+          batches and their candidates never interleave.
         * Within the same batch, candidates appear in generation order
           (``index_in_batch`` ascending), so the UI can always tell which
           candidate was produced first.
@@ -485,14 +498,19 @@ class NovelRepository:
             )
             for row in rows
         )
-        # Group by batch (or by candidate for legacy rows), preserving the
-        # newest-first insertion order of the groups.
+        # Group by the unique batch run id (or by candidate for standalone
+        # rows), preserving the newest-first insertion order of the groups.
+        # batch_fingerprint is content-addressed and may be shared by distinct
+        # batches, so it must never be used as a grouping key.
         groups: dict[str, list[CandidateListItem]] = {}
         for item in items:
+            context_run_id = (
+                item.context.run_id if item.context is not None else ""
+            )
             key = (
-                item.context.batch_fingerprint
-                if item.context is not None
-                else item.candidate.id
+                context_run_id
+                if context_run_id
+                else f"standalone:{item.candidate.id}"
             )
             groups.setdefault(key, []).append(item)
         ordered: list[CandidateListItem] = []

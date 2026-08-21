@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 from typing import Any, Protocol
+from uuid import uuid4
 
 from pydantic import ValidationError
 
@@ -289,6 +290,10 @@ class CreationService:
         Semantics:
         - Exactly ``count`` provider calls, one per candidate, never more and
           never retried (adapters.py has no retry; this must not add one).
+        - Every candidate is bound to a unique per-request ``batch_id``
+          (persisted as ``run_id``): two identical requests are two distinct
+          batches and stay distinct after a restart. ``batch_fingerprint`` is
+          content-addressed and kept for audit only; it is not an identity.
         - A provider failure at call ``i`` purges every candidate already
           created for this batch and raises :class:`BatchModelRequestError`
           reporting ``calls_attempted = i + 1``. A configuration error on the
@@ -302,6 +307,11 @@ class CreationService:
         chapter = self.repository.get_chapter(chapter_id)
         instruction = self._resolve_instruction(chapter, instruction)
         provider_name = self.model_adapter.provider_name
+        # Unique per-request batch/run id: two identical requests (same
+        # chapter revision + instruction + count) must remain distinguishable
+        # across restarts, so the group identity is a fresh uuid, never the
+        # content-addressed fingerprint below.
+        batch_id = str(uuid4())
         batch_fingerprint = hashlib.sha256(
             f"{chapter.id}|{chapter.revision}|{instruction}|{provider_name}|{count}".encode(
                 "utf-8"
@@ -339,6 +349,7 @@ class CreationService:
             )
             context = self.repository.create_candidate_context(
                 candidate_id=candidate.id,
+                run_id=batch_id,
                 batch_fingerprint=batch_fingerprint,
                 index_in_batch=index,
                 requested_count=count,
@@ -360,6 +371,7 @@ class CreationService:
             candidates.append((candidate, context, metrics))
         return BatchGenerationResult(
             chapter=chapter,
+            batch_id=batch_id,
             source_revision=chapter.revision,
             requested_count=count,
             calls_made=count,

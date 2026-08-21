@@ -120,6 +120,33 @@ export async function createNextChapterFlow(
 }
 
 
+/** Switch to another chapter only after the current draft is flushed.
+ *  A failed/stale save (or any save exception) aborts the switch: no
+ *  chapterSelected is dispatched, so the active chapter, its unsaved
+ *  draftText and the dirty flag are all preserved. Returns true when the
+ *  switch happened, false when it was aborted. */
+export async function switchChapterFlow(
+  chapterId: string,
+  dirty: boolean,
+  save: () => Promise<Chapter | null>,
+  dispatch: (action: WorkspaceAction) => void,
+): Promise<boolean> {
+  dispatch({ type: 'errorCleared' })
+  let flushed: Chapter | null
+  try {
+    flushed = await flushDirtyDraft(dirty, save)
+  } catch {
+    // save() implementations normally catch and report their own errors and
+    // return null; treat any unexpected exception identically as a failed
+    // flush so the switch still aborts safely.
+    flushed = null
+  }
+  if (dirty && !flushed) return false
+  dispatch({ type: 'chapterSelected', chapterId })
+  return true
+}
+
+
 
 function withChapter(project: Project, chapter: Chapter): Project {
   return {

@@ -15,6 +15,7 @@ import type { WorkspaceAction, WorkspaceState } from './workspaceState'
 import {
   createNextChapterFlow,
   initialWorkspaceState,
+  switchChapterFlow,
   workspaceReducer,
 } from './workspaceState'
 
@@ -673,6 +674,7 @@ describe('workspace state', () => {
     function batch(ids: string[] = ['candidate-b0', 'candidate-b1']): CandidateBatch {
       return {
         chapter_id: 'chapter-1',
+        batch_id: 'run-1',
         source_revision: 2,
         requested_count: 2,
         calls_made: 2,
@@ -1072,5 +1074,89 @@ describe('workspace state', () => {
       expect(accepted.candidateBatch?.candidates.map(item => item.id)).toEqual(['candidate-b0', 'candidate-b1'])
       expect(accepted.selectedCandidateId).toBe('candidate-b0')
     })
+  })
+})
+
+describe('chapter switch', () => {
+  it('flushes the dirty draft before switching, in save-then-select order', async () => {
+    const events: string[] = []
+    const dispatched: WorkspaceAction[] = []
+    const result = await switchChapterFlow(
+      'chapter-2',
+      true,
+      async () => {
+        events.push('save')
+        return { ...project.chapters[0], canon_text: '已保存', revision: 3 }
+      },
+      action => {
+        if (action.type === 'chapterSelected') events.push('chapterSelected')
+        dispatched.push(action)
+      },
+    )
+
+    expect(events).toEqual(['save', 'chapterSelected'])
+    expect(result).toBe(true)
+    expect(dispatched.some(action => action.type === 'chapterSelected')).toBe(true)
+  })
+
+  it('aborts the switch when the flush save fails, keeping the current chapter and draft', async () => {
+    const dispatched: WorkspaceAction[] = []
+    const result = await switchChapterFlow(
+      'chapter-2',
+      true,
+      async () => null,
+      action => dispatched.push(action),
+    )
+
+    expect(result).toBe(false)
+    expect(dispatched.some(action => action.type === 'chapterSelected')).toBe(false)
+
+    // With no chapterSelected the reducer never replaces the current chapter
+    // or its unsaved draft.
+    const opened = workspaceReducer(initialWorkspaceState, {
+      type: 'projectSelected',
+      project,
+    })
+    const edited = workspaceReducer(opened, {
+      type: 'draftChanged',
+      text: '还未保存的草稿',
+    })
+    const after = dispatched.reduce(workspaceReducer, edited)
+    expect(after.activeChapterId).toBe('chapter-1')
+    expect(after.draftText).toBe('还未保存的草稿')
+    expect(after.dirty).toBe(true)
+  })
+
+  it('aborts the switch when the flush save throws', async () => {
+    const dispatched: WorkspaceAction[] = []
+    const result = await switchChapterFlow(
+      'chapter-2',
+      true,
+      async () => {
+        throw new Error('boom')
+      },
+      action => dispatched.push(action),
+    )
+
+    expect(result).toBe(false)
+    expect(dispatched.some(action => action.type === 'chapterSelected')).toBe(false)
+  })
+
+  it('switches without flushing when the draft is clean', async () => {
+    let saveCalled = false
+    const dispatched: WorkspaceAction[] = []
+    const result = await switchChapterFlow(
+      'chapter-2',
+      false,
+      async () => {
+        saveCalled = true
+        return null
+      },
+      action => dispatched.push(action),
+    )
+
+    expect(saveCalled).toBe(false)
+    expect(result).toBe(true)
+    expect(dispatched.some(action => action.type === 'chapterSelected')).toBe(true)
   })
 })
