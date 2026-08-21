@@ -34,14 +34,22 @@ export function createApiClient(
     const headers = new Headers(init?.headers)
     if (init?.body) headers.set('Content-Type', 'application/json')
     const response = await fetcher(`${baseUrl}${path}`, { ...init, headers })
-    const payload = await response.json()
     if (!response.ok) {
-      const detail = payload && typeof payload === 'object' && 'detail' in payload
-        ? payload.detail
-        : payload
+      // Resolve detail best-effort: if the body is not JSON (e.g. a reverse
+      // proxy error page) we must still throw a stable ApiError rather than
+      // letting response.json() surface a SyntaxError.
+      let detail: unknown = null
+      try {
+        const parsed = await response.json()
+        detail = parsed && typeof parsed === 'object' && 'detail' in (parsed as Record<string, unknown>)
+          ? (parsed as Record<string, unknown>).detail
+          : parsed
+      } catch {
+        detail = null
+      }
       throw new ApiError(response.status, detail)
     }
-    return payload as T
+    return (await response.json()) as T
   }
 
   return {

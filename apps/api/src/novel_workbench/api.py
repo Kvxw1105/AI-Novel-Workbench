@@ -129,6 +129,24 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
             )
         except RepositoryNotFoundError:
             raise _not_found("chapter", chapter_id) from None
+        except adapters.ModelConfigurationError:
+            # Provider config missing/invalid at request time. Keep the body
+            # generic: never expose upstream detail or the API key.
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "code": "model_configuration",
+                    "message": "真实模型供应商配置缺失或无效。",
+                },
+            ) from None
+        except adapters.ModelRequestError:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail={
+                    "code": "model_unavailable",
+                    "message": "模型供应商请求失败，请稍后重试或检查配置。",
+                },
+            ) from None
         return asdict(candidate)
 
     @app.post("/api/candidates/{candidate_id}/accept")

@@ -73,6 +73,18 @@ powershell -ExecutionPolicy Bypass -File scripts/stop-dev.ps1
 
 默认数据库位于 `data/workbench.db`，已被 Git 忽略。模型供应商配置与密钥不会写入数据库；默认使用无需密钥的 `deterministic-local` 适配器。若要启用真实模型，将 `NOVEL_WORKBENCH_MODEL_PROVIDER=openai-compatible` 并设置 `NOVEL_WORKBENCH_OPENAI_BASE_URL`、`NOVEL_WORKBENCH_OPENAI_MODEL`、`NOVEL_WORKBENCH_OPENAI_API_KEY`（密钥仅从进程环境注入，勿提交到仓库或写入数据库/日志）；缺配置会明确失败而不会静默降级。
 
+真实适配器的健壮性与成本约束：
+
+- 请求 payload 固定携带 `max_tokens`（环境变量 `NOVEL_WORKBENCH_OPENAI_MAX_TOKENS`，默认 1024，范围 [1, 1000000]）。
+- 输入成本闸：装配后的用户上下文（整章 + 指令）超出 `NOVEL_WORKBENCH_OPENAI_MAX_INPUT_CHARS`（默认 30000，须 ≥ 1000）时**明确拒绝**发送，而不是静默发送高成本的大 prompt。
+- 响应读取有字节上限（1MB），超限按错误处理；解析 `finish_reason`，当为 `length` 或明显截断时**拒绝生成 Candidate**，绝不把截断内容当作完整候选提交。
+- 请求失败（非 2xx / 网络 / 超时）与以上错误在 API 层映射为结构化 `502`（模型不可用）或 `503`（配置缺失/无效），响应不含上游细节与密钥。
+- 默认**不继承系统/环境代理**：只有显式设置 `NOVEL_WORKBENCH_OPENAI_PROXY` 才会走指定代理。
+- **无自动重试**：单次请求只尝试一次，避免上游抖动导致重复计费；是否重试由上层决定。
+- 上述配置在进程启动时读取一次，修改环境变量后需**重启 API 进程**才会生效（配置错误会直接导致启动失败）。
+
+`NOVEL_WORKBENCH_OPENAI_BASE_URL` 需填写到版本化 API 根（如 `https://host/v1`），不要填到 `/chat/completions`；适配器会自行追加该路径。
+
 生产构建与静态检查：
 
 ```bash

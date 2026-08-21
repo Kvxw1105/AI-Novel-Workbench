@@ -139,4 +139,34 @@ describe('local creation API client', () => {
       detail: { code: 'stale_revision' },
     })
   })
+
+  it('throws a stable ApiError for a non-JSON error body', async () => {
+    // A reverse proxy / gateway can return plain text or HTML. The client
+    // must reject with ApiError (not a SyntaxError from response.json()).
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response('Bad Gateway', {
+        status: 502,
+        headers: { 'Content-Type': 'text/plain' },
+      }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    const request = client.health()
+
+    await expect(request).rejects.toBeInstanceOf(ApiError)
+    await expect(request).rejects.not.toBeInstanceOf(SyntaxError)
+    await expect(request).rejects.toMatchObject({ status: 502, detail: null })
+  })
+
+  it('throws a stable ApiError for an empty error body', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(null, { status: 503 }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    const request = client.health()
+
+    await expect(request).rejects.toBeInstanceOf(ApiError)
+    await expect(request).rejects.toMatchObject({ status: 503, detail: null })
+  })
 })
