@@ -11,10 +11,12 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+import novel_workbench.backup as backup_module
 from novel_workbench.api import create_app
 from novel_workbench.backup import (
     FORMAT_NAME,
     MAX_IMPORT_BYTES,
+    MAX_MEMBER_UNCOMPRESSED,
     BackupService,
     BackupValidationError,
     validate_archive,
@@ -154,9 +156,11 @@ def project_snapshot(db_path: Path, project_id: str) -> dict:
     }
 
 
-def make_zip(entries: list[tuple[str, bytes]]) -> bytes:
+def make_zip(
+    entries: list[tuple[str, bytes]], compress_type: int = zipfile.ZIP_STORED
+) -> bytes:
     buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w") as archive:
+    with zipfile.ZipFile(buffer, "w", compress_type) as archive:
         for name, content in entries:
             archive.writestr(name, content)
     return buffer.getvalue()
@@ -666,6 +670,238 @@ def test_readiness_openai_missing_config_reports_missing(tmp_path: Path, monkeyp
     assert body["model"]["configured"] is False
     assert body["model"]["config_required"] is True
     assert body["checks"]["model_config"] == "missing_config"
+    # A provider needing config that is absent is NOT ready.
+    assert body["status"] == "not_ready"
     # Querying a never-opened database reports unknown without creating it.
     assert body["storage"]["journal_mode"] == "unknown"
     assert not db_path.exists()
+
+
+# ---------------------------------------------------------------------------
+# 8. ZIP bomb / oversized members (Pi review follow-up)
+# ---------------------------------------------------------------------------
+
+
+def test_import_rejects_declared_oversized_member_with_zero_writes(tmp_path: Path):
+    """A member whose *declared* size exceeds the cap is rejected pre-read."""
+    db_path = tmp_path / "bomb1.db"
+    with TestClient(create_app(db_path)) as client:
+        build_accepted_chapter(client)
+    backup = BackupService(Database(db_path))
+    counts_before = db_counts(db_path)
+
+    # ~129 MiB of compressible data: the upload itself is tiny (≈130 KiB),
+    # only the ZipInfo.file_size guard can catch it.
+    payload = b"\x00" * (MAX_MEMBER_UNCOMPRESSED + 1)
+    bomb = make_zip(
+        [
+            ("manifest.json", json.dumps(minimal_manifest(), ensure_ascii=False).encode()),
+            ("project.json", payload),
+        ],
+        compress_type=zipfile.ZIP_DEFLATED,
+    )
+    assert len(bomb) < MAX_IMPORT_BYTES
+
+    with pytest.raises(BackupValidationError) as exc_info:
+        backup.import_archive(bomb)
+    assert exc_info.value.code == "too_large"
+    assert db_counts(db_path) == counts_before
+
+
+def test_import_rejects_zip_bomb_compression_ratio_with_zero_writes(tmp_path: Path):
+    """128 MiB of zeros deflates to ~130 KiB: ratio ≈1029 > 1000 → rejected."""
+    db_path = tmp_path / "bomb2.db"
+    with TestClient(create_app(db_path)) as client:
+        build_accepted_chapter(client)
+    backup = BackupService(Database(db_path))
+    counts_before = db_counts(db_path)
+
+    payload = b"\x00" * MAX_MEMBER_UNCOMPRESSED  # exactly at the size cap
+    bomb = make_zip(
+        [
+            ("manifest.json", json.dumps(minimal_manifest(), ensure_ascii=False).encode()),
+            ("project.json", payload),
+        ],
+        compress_type=zipfile.ZIP_DEFLATED,
+    )
+    assert len(bomb) < MAX_IMPORT_BYTES
+
+    with pytest.raises(BackupValidationError) as exc_info:
+        backup.import_archive(bomb)
+    assert exc_info.value.code == "too_large"
+    assert db_counts(db_path) == counts_before
+
+
+def test_import_rejects_too_many_members_with_zero_writes(tmp_path: Path):
+    db_path = tmp_path / "many.db"
+    with TestClient(create_app(db_path)) as client:
+        project = build_accepted_chapter(client)
+    backup = BackupService(Database(db_path))
+    counts_before = db_counts(db_path)
+    archive = backup.export_project(project["id"])
+    manifest, payload = validate_archive(archive)
+    three_members = make_zip(
+        [
+            ("manifest.json", json.dumps(manifest, ensure_ascii=False).encode()),
+            ("project.json", json.dumps(payload, ensure_ascii=False).encode()),
+            ("extra.json", b"x"),
+        ]
+    )
+    with pytest.raises(BackupValidationError) as exc_info:
+        backup.import_archive(three_members)
+    assert exc_info.value.code == "invalid_payload"
+    assert db_counts(db_path) == counts_before
+
+
+def test_bounded_member_read_guards_beyond_declared_limit():
+    """The bounded read refuses data past its cap even when ZipInfo reports
+    the member as small — the defence against lying metadata."""
+    from novel_workbench.backup import _read_member_bounded
+
+    blob = make_zip([("x", b"A" * 4000)], compress_type=zipfile.ZIP_DEFLATED)
+    with zipfile.ZipFile(io.BytesIO(blob)) as archive:
+        with pytest.raises(BackupValidationError) as exc_info:
+            _read_member_bounded(archive, "x", limit=100)
+    assert exc_info.value.code == "too_large"
+
+
+def test_import_zip_bomb_is_413_with_zero_writes(client, monkeypatch):
+    """API level: too_large maps to a stable 413 and writes nothing."""
+    monkeypatch.setattr(backup_module, "MAX_MEMBER_UNCOMPRESSED", 64 * 1024)
+    before = len(client.get("/api/projects").json())
+
+    payload = b"\x00" * (64 * 1024 + 1)
+    bomb = make_zip(
+        [
+            ("manifest.json", json.dumps(minimal_manifest(), ensure_ascii=False).encode()),
+            ("project.json", payload),
+        ],
+        compress_type=zipfile.ZIP_DEFLATED,
+    )
+    response = client.post(
+        "/api/backup/import", files={"file": ("bomb.zip", bomb, "application/zip")}
+    )
+    assert response.status_code == 413
+    assert response.json()["detail"]["code"] == "too_large"
+    assert len(client.get("/api/projects").json()) == before
+
+
+# ---------------------------------------------------------------------------
+# 9. Duplicate history is rejected in validation, not by IntegrityError
+# ---------------------------------------------------------------------------
+
+
+def test_import_rejects_duplicate_commits_and_states_with_zero_writes(tmp_path: Path):
+    db_path = tmp_path / "dup.db"
+    with TestClient(create_app(db_path)) as client:
+        project = build_full_project(client)
+    backup = BackupService(Database(db_path))
+    counts_before = db_counts(db_path)
+    archive = backup.export_project(project["id"])
+    manifest, payload = validate_archive(archive)
+    manifest_bytes = json.dumps(manifest, ensure_ascii=False).encode()
+
+    dup_commits = copy.deepcopy(payload)
+    dup_commits["commits"].append(dict(dup_commits["commits"][0]))
+    dup_states = copy.deepcopy(payload)
+    dup_states["narrative_state"].append(dict(dup_states["narrative_state"][0]))
+
+    for mutated in (dup_commits, dup_states):
+        with pytest.raises(BackupValidationError) as exc_info:
+            backup.import_archive(
+                make_zip(
+                    [
+                        ("manifest.json", manifest_bytes),
+                        (
+                            "project.json",
+                            json.dumps(mutated, ensure_ascii=False).encode(),
+                        ),
+                    ]
+                )
+            )
+        assert exc_info.value.code == "invalid_payload"
+        assert db_counts(db_path) == counts_before
+
+
+def test_import_duplicate_history_is_422_zero_partial_project(client):
+    """HTTP layer: duplicate pairs yield a stable 422, no partial project."""
+    project = build_full_project(client)
+    archive = client.get(f"/api/backup/projects/{project['id']}/export").content
+    manifest, payload = validate_archive(archive)
+    dup_commits = copy.deepcopy(payload)
+    dup_commits["commits"].append(dict(dup_commits["commits"][0]))
+    manifest_bytes = json.dumps(manifest, ensure_ascii=False).encode()
+
+    before = len(client.get("/api/projects").json())
+    response = client.post(
+        "/api/backup/import",
+        files={
+            "file": (
+                "dup.zip",
+                make_zip(
+                    [
+                        ("manifest.json", manifest_bytes),
+                        (
+                            "project.json",
+                            json.dumps(dup_commits, ensure_ascii=False).encode(),
+                        ),
+                    ]
+                ),
+                "application/zip",
+            )
+        },
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "invalid_payload"
+    assert len(client.get("/api/projects").json()) == before
+
+
+# ---------------------------------------------------------------------------
+# 10. Readiness derives from real database state (Pi review follow-up)
+# ---------------------------------------------------------------------------
+
+
+def test_readiness_not_ready_when_database_unavailable(tmp_path: Path):
+    from fastapi import FastAPI
+
+    from novel_workbench.ops_api import create_ops_router
+
+    blocker = tmp_path / "blocker"
+    blocker.write_text("x", encoding="utf-8")
+    db_path = blocker / "nested" / "ops.db"  # parent is a file → unwritable
+
+    class FakeAdapter:
+        provider_name = "deterministic-local"
+
+    app = FastAPI()
+    app.include_router(create_ops_router(db_path, FakeAdapter()))
+    with TestClient(app) as test_client:
+        body = test_client.get("/api/readiness").json()
+
+    assert body["status"] == "not_ready"
+    assert body["storage"]["exists"] is False
+    assert body["storage"]["writable"] is False
+    assert body["checks"]["database"] == "fail"
+
+
+def test_readiness_not_ready_when_database_corrupt(tmp_path: Path):
+    from fastapi import FastAPI
+
+    from novel_workbench.ops_api import create_ops_router
+
+    db_path = tmp_path / "corrupt.db"
+    db_path.write_bytes(b"this is not a sqlite database")
+
+    class FakeAdapter:
+        provider_name = "deterministic-local"
+
+    app = FastAPI()
+    app.include_router(create_ops_router(db_path, FakeAdapter()))
+    with TestClient(app) as test_client:
+        body = test_client.get("/api/readiness").json()
+
+    assert body["status"] == "not_ready"
+    assert body["storage"]["exists"] is True
+    assert body["storage"]["writable"] is True
+    assert body["storage"]["journal_mode"] == "unknown"
+    assert body["checks"]["database"] == "fail"

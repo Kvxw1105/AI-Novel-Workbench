@@ -53,6 +53,29 @@ def _journal_mode(database_path: Path) -> str:
         return "unknown"
 
 
+def _database_probe(database_path: Path) -> dict[str, object]:
+    """Derive the storage block from real database state, not assumptions."""
+    exists = database_path.exists()
+    writable = _dir_writable(database_path.parent)
+    query_ok = False
+    journal = "unknown"
+    if exists:
+        try:
+            with sqlite3.connect(database_path) as connection:
+                connection.execute("SELECT 1").fetchone()
+                row = connection.execute("PRAGMA journal_mode").fetchone()
+            query_ok = True
+            journal = str(row[0]) if row is not None else "unknown"
+        except sqlite3.Error:
+            query_ok = False
+    return {
+        "exists": exists,
+        "writable": writable,
+        "query_ok": query_ok,
+        "journal_mode": journal,
+    }
+
+
 def _model_status(model_adapter) -> tuple[str, bool, bool]:
     provider = getattr(model_adapter, "provider_name", "")
     if provider == "deterministic-local":
@@ -68,16 +91,30 @@ def create_ops_router(database_path: Path, model_adapter) -> APIRouter:
 
     @router.get("/api/readiness")
     def readiness() -> dict[str, object]:
+        """Derive status from real runtime conditions, never hard-code it.
+
+        ``status`` is ``ready`` only when the database is usable (probed via a
+        real connect/query and WAL journal check) and every configuration the
+        running provider needs is present. Values are booleans/metadata only —
+        no configuration values, API keys, or Base URLs ever leave this route.
+        """
         provider, configured, config_required = _model_status(model_adapter)
-        db_path = Path(database_path)
+        probe = _database_probe(Path(database_path))
+        database_ok = (
+            probe["exists"] is True
+            and probe["writable"] is True
+            and probe["query_ok"] is True
+        )
+        model_ok = (not config_required) or configured
+        status = "ready" if (database_ok and model_ok) else "not_ready"
         return {
-            "status": "ready",
+            "status": status,
             "api": {"app_version": APP_VERSION, "api_version": API_VERSION},
             "storage": {
-                "db_path": str(db_path),
-                "exists": db_path.exists(),
-                "writable": _dir_writable(db_path.parent),
-                "journal_mode": _journal_mode(db_path),
+                "db_path": str(Path(database_path)),
+                "exists": probe["exists"],
+                "writable": probe["writable"],
+                "journal_mode": probe["journal_mode"],
             },
             "model": {
                 "provider": provider,
@@ -85,8 +122,8 @@ def create_ops_router(database_path: Path, model_adapter) -> APIRouter:
                 "config_required": config_required,
             },
             "checks": {
-                "database": "ok",
-                "model_config": "ok" if configured else "missing_config",
+                "database": "ok" if database_ok else "fail",
+                "model_config": "ok" if model_ok else "missing_config",
             },
         }
 

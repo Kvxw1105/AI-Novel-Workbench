@@ -70,14 +70,16 @@ catch {
 }
 
 # ---------------------------------------------------------------------------
-# 3. 健康轮询（0.5s 间隔，最多约 30 秒）
+# 3. 就绪轮询（0.5s 间隔，最多约 30 秒）
+#    /api/health 只代表进程存活；成功以 /api/readiness 的
+#    status=ready（数据库可用 + 模型配置齐备）为准。
 # ---------------------------------------------------------------------------
-$healthUrl = 'http://127.0.0.1:8765/api/health'
+$readinessUrl = 'http://127.0.0.1:8765/api/readiness'
 $ready = $false
 for ($i = 0; $i -lt 60; $i++) {
     try {
-        $response = Invoke-RestMethod -Uri $healthUrl -Method Get -TimeoutSec 2
-        if ($response.status -eq 'ok') {
+        $response = Invoke-RestMethod -Uri $readinessUrl -Method Get -TimeoutSec 2
+        if ($response.status -eq 'ready') {
             $ready = $true
             break
         }
@@ -104,7 +106,18 @@ if ($ready) {
 }
 
 Write-Output ''
-Write-Output '✘ API 未能在 30 秒内就绪，启动可能失败。'
+Write-Output '✘ API 未能在 30 秒内进入就绪状态（status=ready），启动可能失败。'
+$diagSummary = ''
+try {
+    $diag = Invoke-RestMethod -Uri $readinessUrl -Method Get -TimeoutSec 2
+    $diagSummary = ('（readiness: status=' + $diag.status +
+        ' database=' + $diag.checks.database +
+        ' model_config=' + $diag.checks.model_config + '）')
+}
+catch {
+    $diagSummary = '（readiness 端点不可用，进程可能未启动）'
+}
+Write-Output $diagSummary
 Write-Output '请查看 .runtime\api.err.log（最常见原因：端口冲突或配置错误）以及 .runtime\web.err.log：'
 Write-Output ('  ' + (Join-Path $repoRoot '.runtime\api.err.log'))
 Write-Output ('  ' + (Join-Path $repoRoot '.runtime\web.err.log'))

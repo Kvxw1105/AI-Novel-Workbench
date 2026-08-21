@@ -37,6 +37,19 @@ MAX_IMPORT_BYTES = 100 * 1024 * 1024
 
 # The only members an archive may contain, both at the ZIP root.
 _MEMBER_NAMES = frozenset({"manifest.json", "project.json"})
+MAX_MEMBERS = 2
+
+# ZIP-bomb guards, checked against the *declared* ZipInfo sizes before any
+# member is read, and re-enforced while reading (bounded read, below).
+MAX_MEMBER_UNCOMPRESSED = 128 * 1024 * 1024  # per-member declared size
+MAX_TOTAL_UNCOMPRESSED = 256 * 1024 * 1024  # sum of member declared sizes
+MAX_COMPRESSION_RATIO = 1000  # file_size / compress_size sanity ceiling
+
+# Hard caps on list sizes so a structurally valid payload still cannot
+# exhaust memory or the database (the API would never produce these).
+MAX_CHAPTERS = 1000
+MAX_COMMITS = 20_000
+MAX_NARRATIVE_STATES = 20_000
 
 # Bounds mirrored from schemas.py so a backup can never smuggle in a row the
 # live API would refuse to create.
@@ -207,6 +220,8 @@ def _validate_manifest(manifest: Any) -> None:
 def _validate_chapters(chapters: Any) -> None:
     if not isinstance(chapters, list):
         _raise_payload("chapters 必须是数组。")
+    if len(chapters) > MAX_CHAPTERS:
+        _raise_payload(f"章节数量超过上限 {MAX_CHAPTERS}。")
     seen: set[int] = set()
     for index, chapter in enumerate(chapters):
         prefix = f"chapters[{index}]"
@@ -227,6 +242,9 @@ def _validate_chapters(chapters: Any) -> None:
 def _validate_commits(commits: Any, chapter_revisions: dict[int, int]) -> None:
     if not isinstance(commits, list):
         _raise_payload("commits 必须是数组。")
+    if len(commits) > MAX_COMMITS:
+        _raise_payload(f"提交记录数量超过上限 {MAX_COMMITS}。")
+    seen: set[tuple[int, int]] = set()
     for index, commit in enumerate(commits):
         prefix = f"commits[{index}]"
         if not isinstance(commit, dict):
@@ -241,6 +259,14 @@ def _validate_commits(commits: Any, chapter_revisions: dict[int, int]) -> None:
             1,
             chapter_revisions[number],
         )
+        # Each (chapter, revision) pair can only be committed once; anything
+        # else would later trip UNIQUE constraints during the write.
+        pair = (number, commit["chapter_revision"])
+        if pair in seen:
+            _raise_payload(
+                f"{prefix} 与前面的提交重复（同一章节与修订版本的组合只能出现一次）。"
+            )
+        seen.add(pair)
         _check_str(commit.get("rollback_text"), f"{prefix}.rollback_text", 0, 10_000_000)
         _check_str(commit.get("committed_text"), f"{prefix}.committed_text", 0, 10_000_000)
         _check_str(commit.get("created_at"), f"{prefix}.created_at", 0, 1000)
@@ -251,6 +277,9 @@ def _validate_narrative_state(
 ) -> None:
     if not isinstance(narrative_state, list):
         _raise_payload("narrative_state 必须是数组。")
+    if len(narrative_state) > MAX_NARRATIVE_STATES:
+        _raise_payload(f"叙事状态快照数量超过上限 {MAX_NARRATIVE_STATES}。")
+    seen: set[tuple[int, int]] = set()
     for index, snapshot in enumerate(narrative_state):
         prefix = f"narrative_state[{index}]"
         if not isinstance(snapshot, dict):
@@ -265,6 +294,14 @@ def _validate_narrative_state(
             1,
             chapter_revisions[number],
         )
+        # narrative_state_snapshots has UNIQUE(chapter_id, chapter_revision);
+        # a duplicate pair must be rejected here, not by an IntegrityError.
+        pair = (number, snapshot["chapter_revision"])
+        if pair in seen:
+            _raise_payload(
+                f"{prefix} 与前面的叙事状态重复（同一章节与修订版本的组合只能出现一次）。"
+            )
+        seen.add(pair)
         if not isinstance(snapshot.get("state"), dict):
             _raise_payload(f"{prefix}.state 必须是对象。")
         _check_str(snapshot.get("created_at"), f"{prefix}.created_at", 0, 1000)
@@ -348,12 +385,33 @@ def _validate_payload(payload: Any) -> None:
     _validate_blueprint(payload.get("blueprint"))
 
 
+def _read_member_bounded(archive: zipfile.ZipFile, name: str, limit: int) -> bytes:
+    """Read one member with a hard cap, guarding against lying metadata.
+
+    The ZipInfo size fields above are advisory claims — a crafted archive can
+    declare one size and decompress another. Reading ``limit + 1`` bytes and
+    comparing the length stops that before it can allocate beyond ``limit``.
+    """
+    with archive.open(name) as member:
+        data = member.read(limit + 1)
+    if len(data) > limit:
+        raise BackupValidationError(
+            "too_large", f"备份成员 {name} 解压后超过大小上限，无法导入。"
+        )
+    return data
+
+
 def validate_archive(data: bytes) -> tuple[dict[str, Any], dict[str, Any]]:
     """Validate an archive end to end; raises BackupValidationError on failure.
 
     Returns ``(manifest, payload)`` when the archive is well-formed. This is a
     pure read — no database is touched, so import can run it fully before the
     first write.
+
+    Security checks run in this order: upload size, member count/name
+    whitelist, *declared* per-member and total uncompressed sizes and
+    compression ratio (ZIP-bomb guards), then a bounded read that catches a
+    metadata lie by refusing to read past the declared cap.
     """
     if len(data) > MAX_IMPORT_BYTES:
         raise BackupValidationError("too_large", "备份文件超过大小上限，无法导入。")
@@ -362,14 +420,37 @@ def validate_archive(data: bytes) -> tuple[dict[str, Any], dict[str, Any]]:
     except zipfile.BadZipFile:
         raise BackupValidationError("not_zip", "上传文件不是有效的 ZIP 备份包。") from None
     with archive:
-        names = archive.namelist()
-        # Whitelist-only members: no absolute paths, no ``..`` traversal, no
-        # duplicate entries — a backup is exactly the two fixed members.
+        infos = archive.infolist()
+        names = [info.filename for info in infos]
+        if len(infos) > MAX_MEMBERS:
+            raise BackupValidationError(
+                "invalid_payload", f"备份包含过多成员（上限 {MAX_MEMBERS} 个）。"
+            )
         if len(names) != len(set(names)):
             raise BackupValidationError("invalid_payload", "备份包包含重复的成员名。")
-        for name in names:
-            if name not in _MEMBER_NAMES:
-                raise BackupValidationError("invalid_payload", "备份包包含非法成员名。")
+        total_uncompressed = 0
+        for info in infos:
+            if info.filename not in _MEMBER_NAMES:
+                raise BackupValidationError(
+                    "invalid_payload", f"备份包包含非法成员名：{info.filename}。"
+                )
+            if info.file_size > MAX_MEMBER_UNCOMPRESSED:
+                raise BackupValidationError(
+                    "too_large",
+                    f"备份成员 {info.filename} 声明解压大小超过上限，无法导入。",
+                )
+            if info.compress_size > 0 and (
+                info.file_size / info.compress_size > MAX_COMPRESSION_RATIO
+            ):
+                raise BackupValidationError(
+                    "too_large",
+                    f"备份成员 {info.filename} 压缩比异常（疑似 ZIP 炸弹），无法导入。",
+                )
+            total_uncompressed += info.file_size
+        if total_uncompressed > MAX_TOTAL_UNCOMPRESSED:
+            raise BackupValidationError(
+                "too_large", "备份包成员总解压大小超过上限，无法导入。"
+            )
         missing = _MEMBER_NAMES - set(names)
         if missing:
             names_text = "、".join(sorted(missing))
@@ -377,13 +458,21 @@ def validate_archive(data: bytes) -> tuple[dict[str, Any], dict[str, Any]]:
                 "missing_member", f"备份包缺少必需成员：{names_text}。"
             )
         try:
-            manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
+            manifest = json.loads(
+                _read_member_bounded(
+                    archive, "manifest.json", MAX_MEMBER_UNCOMPRESSED
+                ).decode("utf-8")
+            )
         except (json.JSONDecodeError, UnicodeDecodeError):
             raise BackupValidationError(
                 "invalid_json", "manifest.json 不是合法的 JSON。"
             ) from None
         try:
-            payload = json.loads(archive.read("project.json").decode("utf-8"))
+            payload = json.loads(
+                _read_member_bounded(
+                    archive, "project.json", MAX_MEMBER_UNCOMPRESSED
+                ).decode("utf-8")
+            )
         except (json.JSONDecodeError, UnicodeDecodeError):
             raise BackupValidationError(
                 "invalid_json", "project.json 不是合法的 JSON。"
