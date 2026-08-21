@@ -64,6 +64,10 @@ export function createApiClient(
         method: 'POST',
         body: JSON.stringify(project),
       }),
+    createChapter: (projectId: string) =>
+      request<Chapter>(`/api/projects/${projectId}/chapters`, {
+        method: 'POST',
+      }),
     updateChapter: (chapterId: string, chapter: ChapterUpdate) =>
       request<Chapter>(`/api/chapters/${chapterId}`, {
         method: 'PATCH',

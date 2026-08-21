@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import type { AcceptResult, Candidate, Project } from './api/types'
+import type { WorkspaceState } from './workspaceState'
 import { initialWorkspaceState, workspaceReducer } from './workspaceState'
 
 
@@ -154,5 +155,171 @@ describe('workspace state', () => {
     expect(saved.draftText).toBe('保存途中继续输入的新正文')
     expect(saved.dirty).toBe(true)
     expect(saved.activeProject?.chapters[0].revision).toBe(3)
+  })
+
+  describe('multi-chapter switching', () => {
+    const chapterTwo: Project['chapters'][number] = {
+      id: 'chapter-2',
+      project_id: 'project-1',
+      number: 2,
+      title: '第二章',
+      canon_text: '第二章正文',
+      revision: 1,
+      created_at: '2026-08-10T00:10:00Z',
+      updated_at: '2026-08-10T00:10:00Z',
+    }
+    const twoChapterProject: Project = {
+      ...project,
+      chapters: [project.chapters[0], chapterTwo],
+    }
+
+    function openTwoChapter(): WorkspaceState {
+      return workspaceReducer(initialWorkspaceState, {
+        type: 'projectSelected',
+        project: twoChapterProject,
+      })
+    }
+
+    it('defaults to the first chapter and tracks the active one', () => {
+      const opened = openTwoChapter()
+
+      expect(opened.activeChapterId).toBe('chapter-1')
+      expect(opened.draftText).toBe('作者正文')
+    })
+
+    it('switches to another chapter and loads its Canon, resetting candidate state', () => {
+      const opened = openTwoChapter()
+      const withCandidate = workspaceReducer(opened, {
+        type: 'candidateGenerated',
+        candidate: { ...candidate, chapter_id: 'chapter-1' },
+      })
+      expect(withCandidate.pendingCandidate).not.toBeNull()
+
+      const switched = workspaceReducer(withCandidate, {
+        type: 'chapterSelected',
+        chapterId: 'chapter-2',
+      })
+
+      expect(switched.activeChapterId).toBe('chapter-2')
+      expect(switched.draftText).toBe('第二章正文')
+      expect(switched.dirty).toBe(false)
+      expect(switched.pendingCandidate).toBeNull()
+    })
+
+    it('creates the next chapter, appends it and opens it empty', () => {
+      const opened = openTwoChapter()
+      const created = workspaceReducer(opened, {
+        type: 'chapterCreated',
+        chapter: {
+          id: 'chapter-3',
+          project_id: 'project-1',
+          number: 3,
+          title: '未命名章节',
+          canon_text: '',
+          revision: 0,
+          created_at: '2026-08-10T00:20:00Z',
+          updated_at: '2026-08-10T00:20:00Z',
+        },
+      })
+
+      expect(created.activeChapterId).toBe('chapter-3')
+      expect(created.draftText).toBe('')
+      expect(created.dirty).toBe(false)
+      expect(created.activeProject?.chapters.map(c => c.number)).toEqual([1, 2, 3])
+    })
+
+    it('does not let a delayed save of chapter A overwrite chapter B', () => {
+      const opened = openTwoChapter()
+      const switched = workspaceReducer(opened, {
+        type: 'chapterSelected',
+        chapterId: 'chapter-2',
+      })
+      const typedInB = workspaceReducer(switched, {
+        type: 'draftChanged',
+        text: '在第二章继续书写',
+      })
+
+      // A save of chapter one completes after the user moved to chapter two.
+      const result = workspaceReducer(typedInB, {
+        type: 'chapterSaved',
+        chapter: { ...project.chapters[0], canon_text: '第一章保存后的正文', revision: 3 },
+        savedText: '第一章保存后的正文',
+      })
+
+      expect(result.activeChapterId).toBe('chapter-2')
+      expect(result.draftText).toBe('在第二章继续书写')
+      expect(result.dirty).toBe(true)
+      expect(result.activeProject?.chapters[1].canon_text).toBe('第二章正文')
+      // The library list reflects chapter one's persisted revision.
+      expect(result.projects[0].chapters[0].revision).toBe(3)
+    })
+
+    it('does not surface a candidate generated for the old chapter after switching', () => {
+      const opened = openTwoChapter()
+      const switched = workspaceReducer(opened, {
+        type: 'chapterSelected',
+        chapterId: 'chapter-2',
+      })
+
+      const result = workspaceReducer(switched, {
+        type: 'candidateGenerated',
+        candidate: { ...candidate, chapter_id: 'chapter-1' },
+      })
+
+      expect(result.activeChapterId).toBe('chapter-2')
+      expect(result.pendingCandidate).toBeNull()
+      expect(result.draftText).toBe('第二章正文')
+    })
+
+    it('shows a candidate only when it belongs to the active chapter', () => {
+      const opened = openTwoChapter()
+      const switched = workspaceReducer(opened, {
+        type: 'chapterSelected',
+        chapterId: 'chapter-2',
+      })
+
+      const result = workspaceReducer(switched, {
+        type: 'candidateGenerated',
+        candidate: { ...candidate, chapter_id: 'chapter-2' },
+      })
+
+      expect(result.pendingCandidate?.chapter_id).toBe('chapter-2')
+      expect(result.draftText).toBe('第二章正文')
+    })
+
+    it('does not overwrite chapter B when an accept for chapter A arrives late', () => {
+      const opened = openTwoChapter()
+      const switched = workspaceReducer(opened, {
+        type: 'chapterSelected',
+        chapterId: 'chapter-2',
+      })
+      const typedInB = workspaceReducer(switched, {
+        type: 'draftChanged',
+        text: '第二章未保存的草稿',
+      })
+      const lateAccept: AcceptResult = {
+        chapter: { ...project.chapters[0], canon_text: candidate.content, revision: 3 },
+        candidate: { ...candidate, status: 'accepted', accepted_at: '2026-08-10T00:05:00Z' },
+        commit: {
+          id: 'commit-1', chapter_id: 'chapter-1', candidate_id: 'candidate-1',
+          chapter_revision: 3, rollback_text: '作者正文', committed_text: candidate.content,
+          created_at: '2026-08-10T00:05:00Z',
+        },
+        state_snapshot: {
+          id: 'state-1', project_id: 'project-1', chapter_id: 'chapter-1',
+          chapter_revision: 3, created_at: '2026-08-10T00:05:00Z',
+          state: { chapter_revision: 3, word_count: 18, active_characters: ['沈砚'], introduced_facts: ['广播再次响起'] },
+        },
+      }
+
+      const result = workspaceReducer(typedInB, { type: 'candidateAccepted', result: lateAccept })
+
+      expect(result.activeChapterId).toBe('chapter-2')
+      expect(result.draftText).toBe('第二章未保存的草稿')
+      expect(result.pendingCandidate).toBeNull()
+      // The library chapter one advances, but not the active chapter two.
+      expect(result.projects[0].chapters[0].revision).toBe(3)
+      expect(result.activeProject?.chapters[1].revision).toBe(1)
+    })
   })
 })

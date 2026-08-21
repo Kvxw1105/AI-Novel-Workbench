@@ -60,6 +60,29 @@ describe('local creation API client', () => {
     )
   })
 
+  it('creates the next chapter for a project', async () => {
+    const created = {
+      id: 'chapter-2',
+      project_id: 'project-1',
+      number: 2,
+      title: '未命名章节',
+      canon_text: '',
+      revision: 0,
+      created_at: '2026-08-10T00:10:00Z',
+      updated_at: '2026-08-10T00:10:00Z',
+    }
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(created), { status: 201 }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    await expect(client.createChapter('project-1')).resolves.toEqual(created)
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://127.0.0.1:8765/api/projects/project-1/chapters',
+      expect.objectContaining({ method: 'POST' }),
+    )
+  })
+
   it('creates a candidate without accepting it', async () => {
     const fetcher = vi.fn().mockResolvedValue(
       new Response(JSON.stringify(candidate), { status: 201 }),
