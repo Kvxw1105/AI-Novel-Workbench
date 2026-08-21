@@ -153,13 +153,15 @@ class NovelRepository:
         """Create a new chapter for a project with the next in-project number.
 
         The next ``number`` is computed inside the same transaction as the
-        insert, so concurrent creations cannot collide on ``UNIQUE(project_id,
-        number)``. Raises :class:`RepositoryNotFoundError` when the project
-        does not exist.
+        insert, and the write path runs with a SQLite IMMEDIATE transaction so
+        concurrent creations serialize instead of both picking the same
+        ``MAX(number) + 1`` and colliding on ``UNIQUE(project_id, number)``.
+        Raises :class:`RepositoryNotFoundError` when the project does not
+        exist.
         """
         chapter_id = str(uuid4())
         now = _now()
-        with self.database.transaction() as connection:
+        with self.database.transaction(immediate=True) as connection:
             project_row = connection.execute(
                 "SELECT id FROM projects WHERE id = ?", (project_id,)
             ).fetchone()

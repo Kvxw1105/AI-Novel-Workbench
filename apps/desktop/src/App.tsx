@@ -8,7 +8,12 @@ import {
 
 import { ApiError, apiClient } from './api/client'
 import type { Candidate, Chapter, Project, ProjectCreate } from './api/types'
-import { initialWorkspaceState, workspaceReducer } from './workspaceState'
+import {
+  createNextChapterFlow,
+  flushDirtyDraft,
+  initialWorkspaceState,
+  workspaceReducer,
+} from './workspaceState'
 import './App.css'
 
 
@@ -172,7 +177,7 @@ function App() {
   const switchChapter = useCallback(async (chapterId: string) => {
     // Flush any unsaved edits to the current chapter before leaving it, so
     // chapter A's in-flight work never gets painted onto chapter B.
-    if (state.dirty) await saveDraft()
+    await flushDirtyDraft(state.dirty, saveDraft)
     dispatch({ type: 'chapterSelected', chapterId })
   }, [state.dirty, saveDraft])
 
@@ -181,13 +186,18 @@ function App() {
     if (!projectId) return
     dispatch({ type: 'errorCleared' })
     try {
-      const created = await apiClient.createChapter(projectId)
-      dispatch({ type: 'chapterCreated', chapter: created })
-      playTile()
+      const created = await createNextChapterFlow(
+        projectId,
+        state.dirty,
+        saveDraft,
+        apiClient.createChapter,
+        dispatch,
+      )
+      if (created) playTile()
     } catch (error) {
       dispatch({ type: 'failed', message: messageFromError(error) })
     }
-  }, [state.activeProject, playTile])
+  }, [state.activeProject, state.dirty, saveDraft, playTile])
 
   const changeDraft = (text: string) => {
     if (state.pendingCandidate) dispatch({ type: 'candidateCleared' })

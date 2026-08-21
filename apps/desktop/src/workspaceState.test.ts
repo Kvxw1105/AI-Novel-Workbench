@@ -1,8 +1,12 @@
 import { describe, expect, it } from 'vitest'
 
-import type { AcceptResult, Candidate, Project } from './api/types'
-import type { WorkspaceState } from './workspaceState'
-import { initialWorkspaceState, workspaceReducer } from './workspaceState'
+import type { AcceptResult, Candidate, Chapter, Project } from './api/types'
+import type { WorkspaceAction, WorkspaceState } from './workspaceState'
+import {
+  createNextChapterFlow,
+  initialWorkspaceState,
+  workspaceReducer,
+} from './workspaceState'
 
 
 const project: Project = {
@@ -320,6 +324,97 @@ describe('workspace state', () => {
       // The library chapter one advances, but not the active chapter two.
       expect(result.projects[0].chapters[0].revision).toBe(3)
       expect(result.activeProject?.chapters[1].revision).toBe(1)
+    })
+  })
+
+  describe('create next chapter flush guard', () => {
+    const nextChapter: Chapter = {
+      id: 'chapter-2',
+      project_id: 'project-1',
+      number: 2,
+      title: '未命名章节',
+      canon_text: '',
+      revision: 0,
+      created_at: '2026-08-10T00:20:00Z',
+      updated_at: '2026-08-10T00:20:00Z',
+    }
+
+    it('flushes the dirty draft before creating and opening the next chapter', async () => {
+      const events: string[] = []
+      const dispatched: WorkspaceAction[] = []
+      const result = await createNextChapterFlow(
+        'project-1',
+        true,
+        async () => {
+          events.push('save')
+          return { ...project.chapters[0], canon_text: '已保存的正文', revision: 3 }
+        },
+        async projectId => {
+          events.push('create')
+          expect(projectId).toBe('project-1')
+          return nextChapter
+        },
+        action => {
+          if (action.type === 'chapterCreated') events.push('chapterCreated')
+          dispatched.push(action)
+        },
+      )
+
+      // Save of the old chapter strictly precedes the creation and switch.
+      expect(events).toEqual(['save', 'create', 'chapterCreated'])
+      expect(result).toBe(nextChapter)
+      expect(dispatched.some(action => action.type === 'chapterCreated')).toBe(true)
+    })
+
+    it('aborts creation and switching when the flush save fails, keeping the draft', async () => {
+      let createCalled = false
+      const dispatched: WorkspaceAction[] = []
+      const result = await createNextChapterFlow(
+        'project-1',
+        true,
+        async () => null,
+        async () => {
+          createCalled = true
+          return nextChapter
+        },
+        action => dispatched.push(action),
+      )
+
+      expect(result).toBeNull()
+      expect(createCalled).toBe(false)
+      expect(dispatched.some(action => action.type === 'chapterCreated')).toBe(false)
+
+      // Without a chapterCreated dispatch the reducer never replaces the
+      // current chapter or its unsaved draft.
+      const opened = workspaceReducer(initialWorkspaceState, {
+        type: 'projectSelected',
+        project,
+      })
+      const edited = workspaceReducer(opened, {
+        type: 'draftChanged',
+        text: '还未保存的草稿',
+      })
+      const after = dispatched.reduce(workspaceReducer, edited)
+      expect(after.activeChapterId).toBe('chapter-1')
+      expect(after.draftText).toBe('还未保存的草稿')
+      expect(after.dirty).toBe(true)
+    })
+
+    it('skips the flush when the draft is clean', async () => {
+      let saveCalled = false
+      const result = await createNextChapterFlow(
+        'project-1',
+        false,
+        async () => {
+          saveCalled = true
+          return null
+        },
+        async () => nextChapter,
+        () => {},
+      )
+
+      expect(saveCalled).toBe(false)
+      expect(result).toBe(nextChapter)
     })
   })
 })

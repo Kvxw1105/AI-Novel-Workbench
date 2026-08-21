@@ -58,6 +58,38 @@ export const initialWorkspaceState: WorkspaceState = {
 }
 
 
+/** Shared save guard used by chapter switching and next-chapter creation:
+ *  when the current draft is dirty it is flushed first; a failed save
+ *  returns null so the caller can abort without losing the draft. */
+export async function flushDirtyDraft(
+  dirty: boolean,
+  save: () => Promise<Chapter | null>,
+): Promise<Chapter | null> {
+  if (!dirty) return null
+  return save()
+}
+
+
+/** Create the next chapter only after the current draft is flushed. A save
+ *  failure (network, stale revision, ...) aborts before the API call and
+ *  before any chapterCreated dispatch, so the current chapter keeps its
+ *  unsaved draft and the active chapter never changes. */
+export async function createNextChapterFlow(
+  projectId: string,
+  dirty: boolean,
+  save: () => Promise<Chapter | null>,
+  create: (projectId: string) => Promise<Chapter>,
+  dispatch: (action: WorkspaceAction) => void,
+): Promise<Chapter | null> {
+  dispatch({ type: 'errorCleared' })
+  const flushed = await flushDirtyDraft(dirty, save)
+  if (dirty && !flushed) return null
+  const created = await create(projectId)
+  dispatch({ type: 'chapterCreated', chapter: created })
+  return created
+}
+
+
 
 function withChapter(project: Project, chapter: Chapter): Project {
   return {
