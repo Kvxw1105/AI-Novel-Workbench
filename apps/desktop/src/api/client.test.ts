@@ -66,6 +66,39 @@ const blueprint = {
 }
 
 
+const stateCandidate = {
+  id: 'state-candidate-1',
+  project_id: 'project-1',
+  chapter_id: 'chapter-1',
+  chapter_revision: 1,
+  source_commit_id: 'commit-1',
+  state: {
+    characters: [{ name: '沈砚', knowledge: '负责接收记忆的调查员。' }],
+    world_facts: ['记忆无法伪造'],
+    plot_threads: ['调查船的失踪'],
+    foreshadows: ['预感风暴将至'],
+  },
+  status: 'pending' as const,
+  created_at: '2026-08-10T00:02:00Z',
+  accepted_at: null,
+}
+
+
+const appliedState = {
+  id: 'applied-state-1',
+  project_id: 'project-1',
+  version: 1,
+  state: stateCandidate.state,
+  source_candidate_id: 'state-candidate-1',
+  source_chapter_id: 'chapter-1',
+  source_chapter_revision: 1,
+  source_commit_id: 'commit-1',
+  created_at: '2026-08-10T00:03:00Z',
+  updated_at: '2026-08-10T00:03:00Z',
+  stale: false,
+}
+
+
 describe('local creation API client', () => {
   it('creates a project through the sidecar contract', async () => {
     const fetcher = vi.fn().mockResolvedValue(
@@ -315,5 +348,286 @@ describe('local creation API client', () => {
       status: 404,
       detail: { code: 'blueprint_not_found' },
     })
+  })
+
+it('generates a narrative state candidate for a chapter', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(stateCandidate), { status: 201 }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    await expect(client.generateStateCandidate('chapter-1')).resolves.toEqual(stateCandidate)
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://127.0.0.1:8765/api/chapters/chapter-1/state-candidates',
+      expect.objectContaining({ method: 'POST' }),
+    )
+  })
+
+  it('lists the state candidates of a project', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify([stateCandidate]), { status: 200 }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    await expect(client.listStateCandidates('project-1')).resolves.toEqual([stateCandidate])
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://127.0.0.1:8765/api/projects/project-1/state-candidates',
+      expect.any(Object),
+    )
+  })
+
+  it('accepts a state candidate into the applied narrative state', async () => {
+    const accepted = {
+      applied_state: appliedState,
+      candidate: { ...stateCandidate, status: 'accepted', accepted_at: '2026-08-10T00:04:00Z' },
+    }
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(accepted), { status: 200 }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    await expect(client.acceptStateCandidate('state-candidate-1')).resolves.toEqual(accepted)
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://127.0.0.1:8765/api/state-candidates/state-candidate-1/accept',
+      expect.objectContaining({ method: 'POST' }),
+    )
+  })
+
+  it('rejects a state candidate without touching the applied state', async () => {
+    const rejected = { ...stateCandidate, status: 'rejected' }
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(rejected), { status: 200 }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    await expect(client.rejectStateCandidate('state-candidate-1')).resolves.toEqual(rejected)
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://127.0.0.1:8765/api/state-candidates/state-candidate-1/reject',
+      expect.objectContaining({ method: 'POST' }),
+    )
+  })
+
+  it('loads the applied narrative state of a project', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(appliedState), { status: 200 }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    await expect(client.getAppliedState('project-1')).resolves.toEqual(appliedState)
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://127.0.0.1:8765/api/projects/project-1/applied-state',
+      expect.any(Object),
+    )
+  })
+
+  it('maps a non-pending state candidate to a 409 ApiError', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({
+        detail: { code: 'state_candidate_not_pending', candidate_id: 'state-candidate-1', status: 'accepted' },
+      }), {
+        status: 409,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    const request = client.acceptStateCandidate('state-candidate-1')
+
+    await expect(request).rejects.toBeInstanceOf(ApiError)
+    await expect(request).rejects.toMatchObject({
+      status: 409,
+      detail: { code: 'state_candidate_not_pending' },
+    })
+  })
+
+  it('maps a transitively stale state candidate to a 409 ApiError', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({
+        detail: { code: 'state_candidate_stale', candidate_id: 'state-candidate-1' },
+      }), {
+        status: 409,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    const request = client.acceptStateCandidate('state-candidate-1')
+
+    await expect(request).rejects.toBeInstanceOf(ApiError)
+    await expect(request).rejects.toMatchObject({
+      status: 409,
+      detail: { code: 'state_candidate_stale' },
+    })
+  })
+
+  describe('candidate batch API', () => {
+    const batchCandidate = {
+      id: 'candidate-b0',
+      chapter_id: 'chapter-1',
+      instruction: '推进未知威胁，并保持当前视角与克制悬疑语气',
+      content: '作者正文\n\n雾里的广播再次响起。',
+      source_revision: 2,
+      status: 'pending' as const,
+      created_at: '2026-08-10T00:03:00Z',
+      accepted_at: null,
+      index_in_batch: 0,
+      metrics: null,
+    }
+
+    const batch = {
+      chapter_id: 'chapter-1',
+      source_revision: 2,
+      requested_count: 2,
+      calls_made: 2,
+      provider_name: 'deterministic-local',
+      batch_fingerprint: 'a1b2c3d4e5f60718',
+      warnings: ['模型为确定性本地模式，质量评价为启发式。'],
+      candidates: [batchCandidate, { ...batchCandidate, id: 'candidate-b1', index_in_batch: 1 }],
+    }
+
+    it('generates a batch of candidates with the requested count', async () => {
+      const fetcher = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify(batch), { status: 200 }),
+      )
+      const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+      await expect(
+        client.generateCandidates('chapter-1', '推进未知威胁，并保持当前视角与克制悬疑语气', 2),
+      ).resolves.toEqual(batch)
+      expect(fetcher).toHaveBeenCalledWith(
+        'http://127.0.0.1:8765/api/chapters/chapter-1/candidates/batch',
+        expect.objectContaining({
+          method: 'POST',
+          body: JSON.stringify({ instruction: '推进未知威胁，并保持当前视角与克制悬疑语气', count: 2 }),
+        }),
+      )
+    })
+
+    it('lists the candidates of a chapter with their batch context and metrics', async () => {
+      const listItem = {
+        candidate: batchCandidate,
+        context: {
+          batch_fingerprint: batch.batch_fingerprint,
+          index_in_batch: 0,
+          requested_count: 2,
+          provider_name: 'deterministic-local',
+          calls_made: 2,
+          instruction: '推进未知威胁，并保持当前视角与克制悬疑语气',
+          created_at: '2026-08-10T00:03:00Z',
+        },
+        metrics: {
+          evaluator_version: '1.0.0',
+          is_heuristic: true,
+          disclaimer: '启发式机械质量评价，不构成文学判断。',
+          overall_score: 0.7,
+          dimensions: [{
+            name: 'length',
+            score: 0.9,
+            status: 'pass',
+            detail: '续写长度合理。',
+            evidence: {},
+          }],
+          issues: [],
+          evaluated_at: '2026-08-10T00:03:01Z',
+        },
+      }
+      const fetcher = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify([listItem]), { status: 200 }),
+      )
+      const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+      await expect(client.listChapterCandidates('chapter-1')).resolves.toEqual([listItem])
+      expect(fetcher).toHaveBeenCalledWith(
+        'http://127.0.0.1:8765/api/chapters/chapter-1/candidates',
+        expect.any(Object),
+      )
+    })
+
+    it('rejects a candidate through the reject endpoint', async () => {
+      const rejected = { ...batchCandidate, status: 'rejected' }
+      const fetcher = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify(rejected), { status: 200 }),
+      )
+      const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+      await expect(client.rejectCandidate('candidate-b0')).resolves.toEqual(rejected)
+      expect(fetcher).toHaveBeenCalledWith(
+        'http://127.0.0.1:8765/api/candidates/candidate-b0/reject',
+        expect.objectContaining({ method: 'POST' }),
+      )
+    })
+
+    it('maps a failed batch generation to an ApiError with structured detail', async () => {
+      const fetcher = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({
+          detail: { code: 'model_unavailable', message: '模型暂时不可用', calls_attempted: 1, requested_count: 2 },
+        }), {
+          status: 502,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+      const request = client.generateCandidates('chapter-1', '推进未知威胁', 2)
+
+      await expect(request).rejects.toBeInstanceOf(ApiError)
+      await expect(request).rejects.toMatchObject({
+        status: 502,
+        detail: { code: 'model_unavailable', calls_attempted: 1, requested_count: 2 },
+      })
+    })
+
+    it('maps a 409 reject conflict to an ApiError with candidate status', async () => {
+      const fetcher = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({
+          detail: { code: 'candidate_not_pending', candidate_id: 'candidate-b0', status: 'accepted' },
+        }), {
+          status: 409,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+      const request = client.rejectCandidate('candidate-b0')
+
+      await expect(request).rejects.toBeInstanceOf(ApiError)
+      await expect(request).rejects.toMatchObject({
+        status: 409,
+        detail: { code: 'candidate_not_pending', candidate_id: 'candidate-b0', status: 'accepted' },
+      })
+    })
+  })
+})
+
+describe('cross-origin intent header', () => {
+  it('attaches the X-Requested-With intent header to mutating requests', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(project), { status: 201 }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    await client.createProject({
+      title: '烬海回声',
+      premise: '失踪科考船发送调查员的私人记忆',
+      genre: '近未来悬疑',
+    })
+
+    const init = fetcher.mock.calls[0][1] as RequestInit
+    const headers = new Headers(init.headers)
+    expect(headers.get('X-Requested-With')).toBe('ai-novel-workbench')
+  })
+
+  it('attaches the intent header to read requests as well', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ status: 'ok', storage: 'sqlite', model_provider: 'deterministic-local' }), { status: 200 }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    await client.health()
+
+    const init = fetcher.mock.calls[0][1] as RequestInit
+    const headers = new Headers(init.headers)
+    expect(headers.get('X-Requested-With')).toBe('ai-novel-workbench')
+    expect(headers.get('Content-Type')).toBeNull()
   })
 })

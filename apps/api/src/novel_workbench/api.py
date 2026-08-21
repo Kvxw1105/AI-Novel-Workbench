@@ -5,22 +5,41 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, status
+from fastapi import FastAPI, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from . import adapters
+from .backup import BackupService
+from .backup_api import create_backup_router
+from .evaluation import metrics_to_dict
+from .models import AppliedState, CandidateContext
+from .ops_api import create_ops_router
 from .repository import (
     NovelRepository,
     RepositoryNotFoundError,
+    StaleCandidateStatusError,
     StaleRevisionError,
 )
-from .schemas import BlueprintCreate, CandidateCreate, ChapterUpdate, ProjectCreate
+from .schemas import (
+    BlueprintCreate,
+    CandidateBatchCreate,
+    CandidateCreate,
+    ChapterUpdate,
+    ProjectCreate,
+)
 from .service import (
+    BatchModelRequestError,
     BlueprintService,
     BlueprintValidationError,
     CreationService,
     StaleBlueprintCandidateError,
     StaleCandidateError,
+)
+from .state_service import (
+    StateCandidateStateError,
+    StateService,
+    StaleStateCandidateError,
 )
 
 
@@ -57,11 +76,80 @@ def _stale_blueprint_candidate(error: StaleBlueprintCandidateError) -> HTTPExcep
     )
 
 
+def _stale_state_candidate(error: StateCandidateStateError) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail={
+            "code": "state_candidate_not_pending",
+            "candidate_id": error.candidate_id,
+            "status": error.status,
+        },
+    )
+
+
+def _stale_state_canon(error: StaleStateCandidateError) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail={
+            "code": "state_candidate_stale",
+            "candidate_id": error.candidate_id,
+        },
+    )
+
+
+def _applied_state_payload(
+    state_service: StateService, applied: AppliedState
+) -> dict[str, Any]:
+    """Serialize an applied state with a computed ``stale`` flag.
+
+    ``stale`` mirrors the service's staleness check against the stored
+    canonical fingerprint: true when any chapter the state inherits from has
+    moved since it was applied (or when the row predates fingerprinting).
+    """
+    return {**asdict(applied), "stale": state_service.applied_state_is_stale(applied)}
+
+
 # starlette renamed the 422 constant to HTTP_422_UNPROCESSABLE_CONTENT in
 # newer releases, while older starlette only ships HTTP_422_UNPROCESSABLE_ENTITY.
 # A plain int keeps the schema-error status stable across both dependency
 # ranges instead of depending on which starlette version is installed.
 _HTTP_422_UNPROCESSABLE_CONTENT = 422
+
+# Origins allowed for cross-origin writes. Both the CSRF guard below and the
+# CORS middleware share this list, so they can never drift apart.
+_ALLOWED_DEV_ORIGINS = frozenset(
+    {
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+        "http://127.0.0.1:4174",
+        "http://localhost:4174",
+    }
+)
+
+# Methods with side effects; a cross-site simple request (no custom header)
+# must not be able to reach them from a foreign origin.
+_MUTATING_METHODS = frozenset({"POST", "PATCH", "PUT", "DELETE"})
+
+# Custom intent header sent by the desktop client. A browser page cannot add
+# this header cross-origin without first passing the CORS preflight, which is
+# already restricted to _ALLOWED_DEV_ORIGINS — so its presence is a trusted
+# signal. It keeps the API friendly to non-browser callers (curl, tests,
+# desktop backends) that send no Origin at all.
+_INTENT_HEADER = "x-requested-with"
+
+
+def _context_payload(context: CandidateContext) -> dict[str, Any]:
+    """Serialize a candidate context, exposing run_id as batch_id."""
+    return {
+        "batch_id": context.run_id,
+        "batch_fingerprint": context.batch_fingerprint,
+        "index_in_batch": context.index_in_batch,
+        "requested_count": context.requested_count,
+        "provider_name": context.provider_name,
+        "calls_made": context.calls_made,
+        "instruction": context.instruction,
+        "created_at": context.created_at,
+    }
 
 
 def create_app(database_path: str | Path | None = None) -> FastAPI:
@@ -71,24 +159,63 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
     )
     repository = NovelRepository(resolved_path)
     model_adapter = adapters.build_model_adapter()
-    service = CreationService(repository, model_adapter)
+    state_service = StateService(repository)
+    service = CreationService(repository, model_adapter, state_service=state_service)
     blueprint_service = BlueprintService(repository, model_adapter)
     app = FastAPI(title="AI Novel Workbench Local API", version="0.1.0")
     app.state.repository = repository
     app.state.creation_service = service
     app.state.blueprint_service = blueprint_service
+    app.state.state_service = state_service
+    backup_service = BackupService(repository.database)
+    app.include_router(create_ops_router(resolved_path, model_adapter))
+    app.include_router(create_backup_router(backup_service))
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            "http://127.0.0.1:5173",
-            "http://localhost:5173",
-            "http://127.0.0.1:4174",
-            "http://localhost:4174",
-        ],
+        allow_origins=sorted(_ALLOWED_DEV_ORIGINS),
         allow_credentials=False,
         allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
-        allow_headers=["Content-Type"],
+        # X-Requested-With must be preflight-allowable or the browser would
+        # reject the desktop client's intent header before it is ever sent.
+        allow_headers=["Content-Type", "X-Requested-With"],
     )
+
+    @app.middleware("http")
+    async def guard_mutating_requests(request: Request, call_next: Any) -> Response:
+        """Block cross-origin writes from unapproved origins.
+
+        A mutating request (POST/PATCH/PUT/DELETE under /api) is rejected with
+        403 *before* the endpoint runs — so a rejected request can never write
+        — unless one of these holds:
+
+        * no ``Origin`` header at all (curl, TestClient, desktop tooling), or
+        * the ``Origin`` is one of the allowed local dev origins, or
+        * the request carries the desktop client's intent header
+          (``X-Requested-With``), which foreign browser pages cannot forge
+          without passing the CORS preflight first.
+
+        The error body stays generic: nothing about the request (origin, key
+        material, upstream detail) is echoed back.
+        """
+        if (
+            request.method in _MUTATING_METHODS
+            and request.url.path.startswith("/api/")
+        ):
+            origin = request.headers.get("origin")
+            if origin:
+                allowed = origin in _ALLOWED_DEV_ORIGINS
+                has_intent = request.headers.get(_INTENT_HEADER) is not None
+                if not allowed and not has_intent:
+                    return JSONResponse(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        content={
+                            "detail": {
+                                "code": "origin_not_allowed",
+                                "message": "跨源写入被拒绝：请求来源未被允许。",
+                            }
+                        },
+                    )
+        return await call_next(request)
 
     @app.get("/api/health")
     def health() -> dict[str, str]:
@@ -203,6 +330,97 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
             ) from error
         return asdict(result)
 
+    @app.post("/api/chapters/{chapter_id}/candidates/batch")
+    def generate_candidates_batch(
+        chapter_id: str, payload: CandidateBatchCreate
+    ) -> dict[str, Any]:
+        try:
+            result = service.generate_candidates_batch(
+                chapter_id, payload.instruction.strip(), payload.count
+            )
+        except RepositoryNotFoundError:
+            raise _not_found("chapter", chapter_id) from None
+        except adapters.ModelConfigurationError:
+            # Provider config missing/invalid at request time. Keep the body
+            # generic: never expose upstream detail or the API key.
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "code": "model_configuration",
+                    "message": "真实模型供应商配置缺失或无效。",
+                },
+            ) from None
+        except BatchModelRequestError as error:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail={
+                    "code": "model_unavailable",
+                    "message": "模型供应商请求失败，请稍后重试或检查配置。",
+                    "calls_attempted": error.calls_attempted,
+                    "requested_count": payload.count,
+                },
+            ) from error
+        except adapters.ModelRequestError:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail={
+                    "code": "model_unavailable",
+                    "message": "模型供应商请求失败，请稍后重试或检查配置。",
+                },
+            ) from None
+        return {
+            "chapter_id": result.chapter.id,
+            "batch_id": result.batch_id,
+            "source_revision": result.source_revision,
+            "requested_count": result.requested_count,
+            "calls_made": result.calls_made,
+            "provider_name": result.provider_name,
+            "batch_fingerprint": result.batch_fingerprint,
+            "warnings": list(result.warnings),
+            "candidates": [
+                {
+                    **asdict(candidate),
+                    "index_in_batch": context.index_in_batch,
+                    "metrics": metrics_to_dict(metrics) if metrics is not None else None,
+                }
+                for candidate, context, metrics in result.candidates
+            ],
+        }
+
+    @app.get("/api/chapters/{chapter_id}/candidates")
+    def list_chapter_candidates(chapter_id: str) -> list[dict[str, Any]]:
+        try:
+            repository.get_chapter(chapter_id)
+        except RepositoryNotFoundError:
+            raise _not_found("chapter", chapter_id) from None
+        return [
+            {
+                "candidate": asdict(item.candidate),
+                "context": _context_payload(item.context)
+                if item.context is not None
+                else None,
+                "metrics": metrics_to_dict(item.metrics) if item.metrics is not None else None,
+            }
+            for item in repository.list_candidates(chapter_id)
+        ]
+
+    @app.post("/api/candidates/{candidate_id}/reject")
+    def reject_candidate(candidate_id: str) -> dict[str, Any]:
+        try:
+            candidate = repository.reject_candidate(candidate_id)
+        except RepositoryNotFoundError:
+            raise _not_found("candidate", candidate_id) from None
+        except StaleCandidateStatusError as error:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "candidate_not_pending",
+                    "candidate_id": error.candidate_id,
+                    "status": error.status,
+                },
+            ) from error
+        return asdict(candidate)
+
     @app.post(
         "/api/projects/{project_id}/blueprint-candidates",
         status_code=status.HTTP_201_CREATED,
@@ -286,6 +504,65 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
                 detail={"code": "not_found", "resource": "blueprint"},
             )
         return asdict(blueprint)
+
+    @app.post(
+        "/api/chapters/{chapter_id}/state-candidates",
+        status_code=status.HTTP_201_CREATED,
+    )
+    def generate_state_candidate(chapter_id: str) -> dict[str, Any]:
+        try:
+            candidate = state_service.generate_candidate_for_chapter(chapter_id)
+        except RepositoryNotFoundError:
+            raise _not_found("chapter", chapter_id) from None
+        return asdict(candidate)
+
+    @app.get("/api/projects/{project_id}/state-candidates")
+    def list_state_candidates(project_id: str) -> list[dict[str, Any]]:
+        if repository.get_project(project_id) is None:
+            raise _not_found("project", project_id)
+        candidates = state_service.list_state_candidates(project_id)
+        return [asdict(candidate) for candidate in candidates]
+
+    @app.post("/api/state-candidates/{state_candidate_id}/accept")
+    def accept_state_candidate(state_candidate_id: str) -> dict[str, Any]:
+        try:
+            result = state_service.accept_state_candidate(state_candidate_id)
+        except RepositoryNotFoundError:
+            raise _not_found("state_candidate", state_candidate_id) from None
+        except StaleStateCandidateError as error:
+            # The candidate's source Canon chapters moved after generation:
+            # refuse rather than baking inherited state onto changed canon.
+            raise _stale_state_canon(error) from error
+        except StateCandidateStateError as error:
+            raise _stale_state_candidate(error) from error
+        return {
+            "applied_state": _applied_state_payload(
+                state_service, result.applied_state
+            ),
+            "candidate": asdict(result.candidate),
+        }
+
+    @app.post("/api/state-candidates/{state_candidate_id}/reject")
+    def reject_state_candidate(state_candidate_id: str) -> dict[str, Any]:
+        try:
+            candidate = state_service.reject_state_candidate(state_candidate_id)
+        except RepositoryNotFoundError:
+            raise _not_found("state_candidate", state_candidate_id) from None
+        except StateCandidateStateError as error:
+            raise _stale_state_candidate(error) from error
+        return asdict(candidate)
+
+    @app.get("/api/projects/{project_id}/applied-state")
+    def get_applied_state(project_id: str) -> dict[str, Any]:
+        if repository.get_project(project_id) is None:
+            raise _not_found("project", project_id)
+        applied = state_service.get_applied_state(project_id)
+        if applied is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "not_found", "resource": "applied_state"},
+            )
+        return _applied_state_payload(state_service, applied)
 
     return app
 

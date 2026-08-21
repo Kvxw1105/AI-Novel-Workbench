@@ -61,6 +61,112 @@ export type AcceptResult = {
   candidate: Candidate
   commit: Commit
   state_snapshot: NarrativeStateSnapshot
+  state_candidate: StateCandidate | null
+}
+
+export type NarrativeStateCharacter = {
+  name: string
+  knowledge: string
+}
+
+export type NarrativeState = {
+  characters: NarrativeStateCharacter[]
+  world_facts: string[]
+  plot_threads: string[]
+  foreshadows: string[]
+}
+
+export type StateCandidate = {
+  id: string
+  project_id: string
+  chapter_id: string
+  chapter_revision: number
+  source_commit_id: string | null
+  state: NarrativeState
+  status: CandidateStatus
+  created_at: string
+  accepted_at: string | null
+  /** Every Canon chapter revision up to (and including) the source chapter
+   *  the state was derived from; null marks a legacy pre-fingerprint row. */
+  canon_fingerprint: Array<[string, number]> | null
+}
+
+export type AppliedState = {
+  id: string
+  project_id: string
+  version: number
+  state: NarrativeState
+  source_candidate_id: string
+  source_chapter_id: string
+  source_chapter_revision: number
+  source_commit_id: string | null
+  created_at: string
+  updated_at: string
+  stale: boolean
+  /** Same canonical dependency fingerprint as the applied candidate. */
+  canon_fingerprint: Array<[string, number]> | null
+}
+
+export type StateAcceptResult = {
+  applied_state: AppliedState
+  candidate: StateCandidate
+}
+
+export type EvaluatorDimension = {
+  name: string
+  score: number
+  status: 'pass' | 'warn' | 'fail' | 'na'
+  detail: string
+  evidence: Record<string, unknown>
+}
+
+export type CandidateMetrics = {
+  evaluator_version: string
+  is_heuristic: boolean
+  disclaimer: string
+  overall_score: number
+  dimensions: EvaluatorDimension[]
+  issues: string[]
+  /** True when the input exceeded the evaluation window: scores describe the
+   *  sampled prefix, and issues carry a "sampled:" entry. */
+  sampled: boolean
+  sampled_input_chars: number
+  evaluated_at: string
+}
+
+/** A candidate produced as part of a multi-candidate batch generation. */
+export type GeneratorCandidate = Candidate & {
+  index_in_batch: number
+  metrics: CandidateMetrics | null
+}
+
+export type CandidateBatch = {
+  chapter_id: string
+  /** Unique id of this generation request; two identical requests have
+   *  different batch_id but may share batch_fingerprint. */
+  batch_id: string
+  source_revision: number
+  requested_count: number
+  calls_made: number
+  provider_name: string
+  batch_fingerprint: string
+  warnings: string[]
+  candidates: GeneratorCandidate[]
+}
+
+export type CandidateListItem = {
+  candidate: Candidate
+  context: {
+    batch_id: string
+    batch_fingerprint: string
+    index_in_batch: number
+    requested_count: number
+    provider_name: string
+    calls_made: number
+    instruction: string
+    created_at: string
+  } | null
+  metrics: CandidateMetrics | null
 }
 
 export type ProjectCreate = Pick<Project, 'title' | 'premise' | 'genre'>

@@ -1,16 +1,21 @@
 import type {
   AcceptResult,
+  AppliedState,
   Blueprint,
   BlueprintAcceptResult,
   BlueprintCandidate,
   BlueprintSourceFormat,
   Candidate,
+  CandidateBatch,
+  CandidateListItem,
   Chapter,
   ChapterUpdate,
   Health,
   NarrativeStateSnapshot,
   Project,
   ProjectCreate,
+  StateAcceptResult,
+  StateCandidate,
 } from './types'
 
 
@@ -37,6 +42,11 @@ export function createApiClient(
   const request = async <T>(path: string, init?: RequestInit): Promise<T> => {
     const headers = new Headers(init?.headers)
     if (init?.body) headers.set('Content-Type', 'application/json')
+    // Cross-origin intent header. Browsers cannot attach it without first
+    // passing the CORS preflight (restricted to allowed dev origins), so the
+    // API trusts its presence on mutating requests; non-browser callers (curl,
+    // tests) send no Origin and are unaffected.
+    headers.set('X-Requested-With', 'ai-novel-workbench')
     const response = await fetcher(`${baseUrl}${path}`, { ...init, headers })
     if (!response.ok) {
       // Resolve detail best-effort: if the body is not JSON (e.g. a reverse
@@ -82,6 +92,17 @@ export function createApiClient(
         method: 'POST',
         body: JSON.stringify({ instruction }),
       }),
+    generateCandidates: (chapterId: string, instruction: string, count: number) =>
+      request<CandidateBatch>(`/api/chapters/${chapterId}/candidates/batch`, {
+        method: 'POST',
+        body: JSON.stringify({ instruction, count }),
+      }),
+    listChapterCandidates: (chapterId: string) =>
+      request<CandidateListItem[]>(`/api/chapters/${chapterId}/candidates`),
+    rejectCandidate: (candidateId: string) =>
+      request<Candidate>(`/api/candidates/${candidateId}/reject`, {
+        method: 'POST',
+      }),
     acceptCandidate: (candidateId: string) =>
       request<AcceptResult>(`/api/candidates/${candidateId}/accept`, {
         method: 'POST',
@@ -107,6 +128,22 @@ export function createApiClient(
       }),
     getBlueprint: (projectId: string) =>
       request<Blueprint>(`/api/projects/${projectId}/blueprint`),
+    generateStateCandidate: (chapterId: string) =>
+      request<StateCandidate>(`/api/chapters/${chapterId}/state-candidates`, {
+        method: 'POST',
+      }),
+    listStateCandidates: (projectId: string) =>
+      request<StateCandidate[]>(`/api/projects/${projectId}/state-candidates`),
+    acceptStateCandidate: (candidateId: string) =>
+      request<StateAcceptResult>(`/api/state-candidates/${candidateId}/accept`, {
+        method: 'POST',
+      }),
+    rejectStateCandidate: (candidateId: string) =>
+      request<StateCandidate>(`/api/state-candidates/${candidateId}/reject`, {
+        method: 'POST',
+      }),
+    getAppliedState: (projectId: string) =>
+      request<AppliedState>(`/api/projects/${projectId}/applied-state`),
   }
 }
 

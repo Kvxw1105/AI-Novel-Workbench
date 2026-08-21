@@ -1,12 +1,17 @@
 import type {
   AcceptResult,
+  AppliedState,
   Blueprint,
   BlueprintAcceptResult,
   BlueprintCandidate,
   Candidate,
+  CandidateBatch,
   Chapter,
+  NarrativeState,
   NarrativeStateSnapshot,
   Project,
+  StateAcceptResult,
+  StateCandidate,
 } from './api/types'
 
 
@@ -21,10 +26,19 @@ export type WorkspaceState = {
   generating: boolean
   accepting: boolean
   pendingCandidate: Candidate | null
+  candidateBatch: CandidateBatch | null
+  selectedCandidateId: string | null
+  /** Monotonic generation counter: identifies which started batch an
+   *  arriving batch response belongs to, so a late response from an older
+   *  batch can never overwrite a newer one. */
+  batchEpoch: number
   pendingBlueprint: BlueprintCandidate | null
   appliedBlueprint: Blueprint | null
   blueprintBusy: boolean
   lastStateSnapshot: NarrativeStateSnapshot | null
+  stateCandidates: StateCandidate[]
+  appliedState: AppliedState | null
+  stateBusy: boolean
   error: string | null
 }
 
@@ -44,12 +58,23 @@ export type WorkspaceAction =
   | { type: 'candidateAcceptanceStarted' }
   | { type: 'candidateAccepted'; result: AcceptResult }
   | { type: 'candidateCleared' }
+  | { type: 'candidateBatchStarted'; chapterId: string; epoch: number }
+  | { type: 'candidateBatchGenerated'; chapterId: string; batch: CandidateBatch; epoch: number }
+  | { type: 'candidateBatchSelectionChanged'; candidateId: string }
+  | { type: 'candidateDiscarded'; candidateId: string; chapterId: string }
+  | { type: 'candidateBatchCleared'; chapterId: string }
   | { type: 'blueprintGenerationStarted' }
   | { type: 'blueprintGenerated'; candidate: BlueprintCandidate }
   | { type: 'blueprintApplyStarted' }
   | { type: 'blueprintApplied'; projectId: string; result: BlueprintAcceptResult }
   | { type: 'blueprintDiscarded' }
   | { type: 'blueprintLoaded'; projectId: string; blueprint: Blueprint | null }
+  | { type: 'stateCandidatesLoaded'; projectId: string; candidates: StateCandidate[] }
+  | { type: 'appliedStateLoaded'; projectId: string; appliedState: AppliedState | null }
+  | { type: 'stateApplyStarted' }
+  | { type: 'stateApplied'; projectId: string; result: StateAcceptResult }
+  | { type: 'stateRejected'; projectId: string; candidateId: string }
+  | { type: 'stateCandidateCreated'; projectId: string; candidate: StateCandidate }
   | { type: 'failed'; message: string }
   | { type: 'errorCleared' }
 
@@ -65,10 +90,16 @@ export const initialWorkspaceState: WorkspaceState = {
   generating: false,
   accepting: false,
   pendingCandidate: null,
+  candidateBatch: null,
+  selectedCandidateId: null,
+  batchEpoch: 0,
   pendingBlueprint: null,
   appliedBlueprint: null,
   blueprintBusy: false,
   lastStateSnapshot: null,
+  stateCandidates: [],
+  appliedState: null,
+  stateBusy: false,
   error: null,
 }
 
@@ -105,6 +136,33 @@ export async function createNextChapterFlow(
 }
 
 
+/** Switch to another chapter only after the current draft is flushed.
+ *  A failed/stale save (or any save exception) aborts the switch: no
+ *  chapterSelected is dispatched, so the active chapter, its unsaved
+ *  draftText and the dirty flag are all preserved. Returns true when the
+ *  switch happened, false when it was aborted. */
+export async function switchChapterFlow(
+  chapterId: string,
+  dirty: boolean,
+  save: () => Promise<Chapter | null>,
+  dispatch: (action: WorkspaceAction) => void,
+): Promise<boolean> {
+  dispatch({ type: 'errorCleared' })
+  let flushed: Chapter | null
+  try {
+    flushed = await flushDirtyDraft(dirty, save)
+  } catch {
+    // save() implementations normally catch and report their own errors and
+    // return null; treat any unexpected exception identically as a failed
+    // flush so the switch still aborts safely.
+    flushed = null
+  }
+  if (dirty && !flushed) return false
+  dispatch({ type: 'chapterSelected', chapterId })
+  return true
+}
+
+
 
 function withChapter(project: Project, chapter: Chapter): Project {
   return {
@@ -121,6 +179,13 @@ function replaceProject(projects: Project[], project: Project): Project[] {
   const exists = projects.some(current => current.id === project.id)
   if (!exists) return [project, ...projects]
   return projects.map(current => current.id === project.id ? project : current)
+}
+
+
+/** Prepend a state candidate to the newest-first list, replacing any
+ *  previous candidate with the same id (e.g. a re-generated one). */
+function prependStateCandidate(candidates: StateCandidate[], candidate: StateCandidate): StateCandidate[] {
+  return [candidate, ...candidates.filter(current => current.id !== candidate.id)]
 }
 
 
@@ -145,12 +210,17 @@ export function workspaceReducer(
         dirty: false,
         loading: false,
         pendingCandidate: null,
+        candidateBatch: null,
+        selectedCandidateId: null,
         pendingBlueprint: null,
         appliedBlueprint: null,
         blueprintBusy: false,
         lastStateSnapshot: action.type === 'projectSelected'
           ? action.stateSnapshot ?? null
           : null,
+        stateCandidates: [],
+        appliedState: null,
+        stateBusy: false,
         error: null,
       }
     }
@@ -166,6 +236,8 @@ export function workspaceReducer(
         draftText: chapter.canon_text,
         dirty: false,
         pendingCandidate: null,
+        candidateBatch: null,
+        selectedCandidateId: null,
         error: null,
       }
     }
@@ -190,6 +262,8 @@ export function workspaceReducer(
         draftText: action.chapter.canon_text,
         dirty: false,
         pendingCandidate: null,
+        candidateBatch: null,
+        selectedCandidateId: null,
         error: null,
       }
     }
@@ -245,6 +319,16 @@ export function workspaceReducer(
       // An acceptance result for a chapter the user is no longer viewing is
       // applied to the library only, never to the current draft.
       const isActiveChapter = action.result.chapter.id === state.activeChapterId
+      // The auto-generated narrative state candidate is project-level data,
+      // so it joins the list regardless of the active chapter — but only for
+      // the project the accept actually happened in.
+      const stateCandidate = action.result.state_candidate
+        && action.result.chapter.project_id === state.activeProject?.id
+        ? action.result.state_candidate
+        : null
+      const stateCandidates = stateCandidate
+        ? prependStateCandidate(state.stateCandidates, stateCandidate)
+        : state.stateCandidates
       if (!isActiveChapter || !state.activeProject) {
         const libraryProject = state.projects
           .map(project =>
@@ -252,9 +336,21 @@ export function workspaceReducer(
               ? withChapter(project, action.result.chapter)
               : project,
           )
-        return { ...state, projects: libraryProject, accepting: false, error: null }
+        return {
+          ...state,
+          projects: libraryProject,
+          accepting: false,
+          stateCandidates,
+          error: null,
+        }
       }
       const project = withChapter(state.activeProject, action.result.chapter)
+      // An accepted candidate that belongs to the current batch retires the
+      // whole batch: its siblings were generated from the same canon revision
+      // and must not be accepted against the new revision.
+      const acceptedFromBatch = state.candidateBatch?.candidates.some(
+        candidate => candidate.id === action.result.candidate.id,
+      ) ?? false
       return {
         ...state,
         activeProject: project,
@@ -263,12 +359,80 @@ export function workspaceReducer(
         dirty: false,
         accepting: false,
         pendingCandidate: null,
+        candidateBatch: acceptedFromBatch ? null : state.candidateBatch,
+        selectedCandidateId: acceptedFromBatch ? null : state.selectedCandidateId,
         lastStateSnapshot: action.result.state_snapshot,
+        stateCandidates,
         error: null,
       }
     }
     case 'candidateCleared':
       return { ...state, pendingCandidate: null }
+    case 'candidateBatchStarted':
+      // A new batch starts from a clean slate: the previous batch (if any) is
+      // replaced and the epoch moves on so late responses of the old batch are
+      // recognised as stale.
+      return {
+        ...state,
+        generating: true,
+        candidateBatch: null,
+        selectedCandidateId: null,
+        batchEpoch: action.epoch,
+        error: null,
+      }
+    case 'candidateBatchGenerated': {
+      // A batch for a chapter the user has since left must not be painted
+      // onto the new chapter; like candidateGenerated, the stale response
+      // still clears the global generating flag.
+      if (action.chapterId !== state.activeChapterId) {
+        return { ...state, generating: false, error: null }
+      }
+      // A response from an older batch of the same chapter is stale: a newer
+      // batch is still in flight and owns the generating flag.
+      if (action.epoch !== state.batchEpoch) {
+        return state
+      }
+      return {
+        ...state,
+        candidateBatch: action.batch,
+        selectedCandidateId: null,
+        generating: false,
+        error: null,
+      }
+    }
+    case 'candidateBatchSelectionChanged': {
+      if (!state.candidateBatch) return state
+      const exists = state.candidateBatch.candidates.some(
+        candidate => candidate.id === action.candidateId,
+      )
+      if (!exists) return state
+      return { ...state, selectedCandidateId: action.candidateId }
+    }
+    case 'candidateDiscarded': {
+      // A rejection recorded after the user left the chapter (typically a late
+      // reject response) must not prune the current chapter's batch.
+      if (action.chapterId !== state.activeChapterId || !state.candidateBatch) {
+        return state
+      }
+      const remaining = state.candidateBatch.candidates.filter(
+        candidate => candidate.id !== action.candidateId,
+      )
+      if (remaining.length === 0) {
+        return { ...state, candidateBatch: null, selectedCandidateId: null }
+      }
+      return {
+        ...state,
+        candidateBatch: { ...state.candidateBatch, candidates: remaining },
+        selectedCandidateId:
+          state.selectedCandidateId === action.candidateId
+            ? null
+            : state.selectedCandidateId,
+      }
+    }
+    case 'candidateBatchCleared': {
+      if (action.chapterId !== state.activeChapterId) return state
+      return { ...state, candidateBatch: null, selectedCandidateId: null }
+    }
     case 'blueprintGenerationStarted':
       return { ...state, blueprintBusy: true, error: null }
     case 'blueprintGenerated': {
@@ -312,6 +476,58 @@ export function workspaceReducer(
       }
       return { ...state, appliedBlueprint: action.blueprint, blueprintBusy: false, error: null }
     }
+    case 'stateCandidatesLoaded': {
+      // A candidate list that resolves after the user switched projects must
+      // not paint the old project's candidates onto the current one.
+      if (action.projectId !== state.activeProject?.id) return state
+      return { ...state, stateCandidates: action.candidates, error: null }
+    }
+    case 'appliedStateLoaded': {
+      // Same ownership guard as stateCandidatesLoaded.
+      if (action.projectId !== state.activeProject?.id) return state
+      return { ...state, appliedState: action.appliedState, error: null }
+    }
+    case 'stateApplyStarted':
+      return { ...state, stateBusy: true, error: null }
+    case 'stateApplied': {
+      // A late accept response for a project the user has since left must not
+      // update the current project's applied state; only the busy flag resets.
+      if (action.projectId !== state.activeProject?.id) {
+        return { ...state, stateBusy: false, error: null }
+      }
+      return {
+        ...state,
+        appliedState: action.result.applied_state,
+        stateCandidates: state.stateCandidates.map(candidate =>
+          candidate.id === action.result.candidate.id ? action.result.candidate : candidate,
+        ),
+        stateBusy: false,
+        error: null,
+      }
+    }
+    case 'stateRejected': {
+      // Best-effort rejection answer: ignore it for a project the user left.
+      if (action.projectId !== state.activeProject?.id) return state
+      return {
+        ...state,
+        stateCandidates: state.stateCandidates.map(candidate =>
+          candidate.id === action.candidateId
+            ? { ...candidate, status: 'rejected' as const }
+            : candidate,
+        ),
+        error: null,
+      }
+    }
+    case 'stateCandidateCreated': {
+      // A regenerated candidate for a project the user has since left is not
+      // surfaced against the current project.
+      if (action.projectId !== state.activeProject?.id) return state
+      return {
+        ...state,
+        stateCandidates: prependStateCandidate(state.stateCandidates, action.candidate),
+        error: null,
+      }
+    }
     case 'failed':
       return {
         ...state,
@@ -320,9 +536,86 @@ export function workspaceReducer(
         generating: false,
         accepting: false,
         blueprintBusy: false,
+        stateBusy: false,
         error: action.message,
       }
     case 'errorCleared':
       return { ...state, error: null }
+  }
+}
+
+
+/** A narrative state is stale when the stored canonical fingerprint — every
+ *  chapter revision up to and including the source chapter, which the
+ *  extracted facts were derived from — no longer matches the project's
+ *  current Canon. Editing any earlier chapter therefore makes the state
+ *  stale. Applied states without a fingerprint (legacy rows) are never
+ *  treated as fresh. A missing applied state is never stale. */
+export function isAppliedStateStale(
+  applied: AppliedState | null,
+  project: Project | null,
+): boolean {
+  if (!applied) return false
+  const fingerprint = applied.canon_fingerprint
+  if (!fingerprint) return true
+  const current = new Map<string, number>(
+    (project?.chapters ?? []).map(chapter => [chapter.id, chapter.revision]),
+  )
+  return fingerprint.some(
+    ([chapterId, revision]) => current.get(chapterId) !== revision,
+  )
+}
+
+
+export type NarrativeStateDiff = {
+  characters: Array<{ name: string; before: string | null; after: string | null }>
+  addedWorldFacts: string[]
+  removedWorldFacts: string[]
+  addedPlotThreads: string[]
+  removedPlotThreads: string[]
+  addedForeshadows: string[]
+  removedForeshadows: string[]
+}
+
+
+function distinct(values: string[]): string[] {
+  return [...new Set(values)]
+}
+
+
+function addedItems(before: string[], after: string[]): string[] {
+  const beforeSet = new Set(before)
+  return distinct(after.filter(item => !beforeSet.has(item)))
+}
+
+
+function removedItems(before: string[], after: string[]): string[] {
+  const afterSet = new Set(after)
+  return distinct(before.filter(item => !afterSet.has(item)))
+}
+
+
+/** Character knowledge aligns by name (a missing side is null); string
+ *  lists are set-differenced with the added side keeping its order. */
+export function diffNarrativeState(
+  before: NarrativeState | null,
+  after: NarrativeState,
+): NarrativeStateDiff {
+  const names = distinct([
+    ...after.characters.map(character => character.name),
+    ...(before?.characters.map(character => character.name) ?? []),
+  ])
+  return {
+    characters: names.map(name => ({
+      name,
+      before: before?.characters.find(character => character.name === name)?.knowledge ?? null,
+      after: after.characters.find(character => character.name === name)?.knowledge ?? null,
+    })),
+    addedWorldFacts: addedItems(before?.world_facts ?? [], after.world_facts),
+    removedWorldFacts: removedItems(before?.world_facts ?? [], after.world_facts),
+    addedPlotThreads: addedItems(before?.plot_threads ?? [], after.plot_threads),
+    removedPlotThreads: removedItems(before?.plot_threads ?? [], after.plot_threads),
+    addedForeshadows: addedItems(before?.foreshadows ?? [], after.foreshadows),
+    removedForeshadows: removedItems(before?.foreshadows ?? [], after.foreshadows),
   }
 }
