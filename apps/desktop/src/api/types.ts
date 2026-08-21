@@ -112,6 +112,55 @@ export type StateAcceptResult = {
   candidate: StateCandidate
 }
 
+export type EvaluatorDimension = {
+  name: string
+  score: number
+  status: 'pass' | 'warn' | 'fail' | 'na'
+  detail: string
+  evidence: Record<string, unknown>
+}
+
+export type CandidateMetrics = {
+  evaluator_version: string
+  is_heuristic: boolean
+  disclaimer: string
+  overall_score: number
+  dimensions: EvaluatorDimension[]
+  issues: string[]
+  evaluated_at: string
+}
+
+/** A candidate produced as part of a multi-candidate batch generation. */
+export type GeneratorCandidate = Candidate & {
+  index_in_batch: number
+  metrics: CandidateMetrics | null
+}
+
+export type CandidateBatch = {
+  chapter_id: string
+  source_revision: number
+  requested_count: number
+  calls_made: number
+  provider_name: string
+  batch_fingerprint: string
+  warnings: string[]
+  candidates: GeneratorCandidate[]
+}
+
+export type CandidateListItem = {
+  candidate: Candidate
+  context: {
+    batch_fingerprint: string
+    index_in_batch: number
+    requested_count: number
+    provider_name: string
+    calls_made: number
+    instruction: string
+    created_at: string
+  } | null
+  metrics: CandidateMetrics | null
+}
+
 export type ProjectCreate = Pick<Project, 'title' | 'premise' | 'genre'>
 
 export type ChapterUpdate = Pick<Chapter, 'title' | 'canon_text'> & {

@@ -6,6 +6,8 @@ import type {
   BlueprintCandidate,
   BlueprintSourceFormat,
   Candidate,
+  CandidateBatch,
+  CandidateListItem,
   Chapter,
   ChapterUpdate,
   Health,
@@ -84,6 +86,17 @@ export function createApiClient(
       request<Candidate>(`/api/chapters/${chapterId}/candidates`, {
         method: 'POST',
         body: JSON.stringify({ instruction }),
+      }),
+    generateCandidates: (chapterId: string, instruction: string, count: number) =>
+      request<CandidateBatch>(`/api/chapters/${chapterId}/candidates/batch`, {
+        method: 'POST',
+        body: JSON.stringify({ instruction, count }),
+      }),
+    listChapterCandidates: (chapterId: string) =>
+      request<CandidateListItem[]>(`/api/chapters/${chapterId}/candidates`),
+    rejectCandidate: (candidateId: string) =>
+      request<Candidate>(`/api/candidates/${candidateId}/reject`, {
+        method: 'POST',
       }),
     acceptCandidate: (candidateId: string) =>
       request<AcceptResult>(`/api/candidates/${candidateId}/accept`, {

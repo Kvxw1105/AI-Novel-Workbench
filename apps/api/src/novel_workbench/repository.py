@@ -8,6 +8,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .database import Database
+from .evaluation import EvaluationResult, eval_to_dict
 from .models import (
     AcceptResult,
     AppliedState,
@@ -17,6 +18,9 @@ from .models import (
     BlueprintChapterPlan,
     BlueprintCharacter,
     Candidate,
+    CandidateContext,
+    CandidateListItem,
+    CandidateMetrics,
     Chapter,
     Commit,
     NarrativeStateSnapshot,
@@ -36,6 +40,23 @@ class StaleRevisionError(RuntimeError):
         self.actual_revision = actual_revision
         super().__init__(
             f"stale chapter revision: expected {expected_revision}, actual {actual_revision}"
+        )
+
+
+class StaleCandidateStatusError(RuntimeError):
+    """Raised when a candidate is no longer pending at mutation time.
+
+    Single home for this error is repository.py: the conditional status UPDATEs
+    (reject, and by extension accept) arbitrate the pending state, and api.py
+    maps this to HTTP 409 "candidate_not_pending".
+    """
+
+    def __init__(self, candidate_id: str, status: str) -> None:
+        self.candidate_id = candidate_id
+        self.status = status
+        super().__init__(
+            f"candidate {candidate_id} is already {status}; only pending "
+            "candidates can be rejected"
         )
 
 
@@ -66,6 +87,32 @@ def _candidate_from_row(row: sqlite3.Row) -> Candidate:
         status=row["status"],
         created_at=row["created_at"],
         accepted_at=row["accepted_at"],
+    )
+
+
+def _candidate_context_from_row(row: sqlite3.Row) -> CandidateContext:
+    return CandidateContext(
+        candidate_id=row["candidate_id"],
+        batch_fingerprint=row["batch_fingerprint"],
+        index_in_batch=row["index_in_batch"],
+        requested_count=row["requested_count"],
+        provider_name=row["provider_name"],
+        calls_made=row["calls_made"],
+        instruction=row["instruction"],
+        created_at=row["created_at"],
+    )
+
+
+def _candidate_metrics_from_row(row: sqlite3.Row) -> CandidateMetrics:
+    return CandidateMetrics(
+        candidate_id=row["candidate_id"],
+        evaluator_version=row["evaluator_version"],
+        dimensions_json=row["dimensions_json"],
+        issues_json=row["issues_json"],
+        overall_score=row["overall_score"],
+        is_heuristic=bool(row["is_heuristic"]),
+        disclaimer=row["disclaimer"],
+        evaluated_at=row["evaluated_at"],
     )
 
 
@@ -388,6 +435,167 @@ class NovelRepository:
             raise RepositoryNotFoundError(f"candidate {candidate_id} was not found")
         return _candidate_from_row(row)
 
+    # ------------------------------------------------------------------
+    # Candidate batches: contexts and mechanical metrics
+    # ------------------------------------------------------------------
+
+    def create_candidate_context(
+        self,
+        *,
+        candidate_id: str,
+        batch_fingerprint: str,
+        index_in_batch: int,
+        requested_count: int,
+        provider_name: str,
+        calls_made: int,
+        instruction: str,
+    ) -> CandidateContext:
+        context_id = str(uuid4())
+        now = _now()
+        with self.database.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO candidate_contexts
+                    (id, candidate_id, batch_fingerprint, index_in_batch,
+                     requested_count, provider_name, calls_made, instruction, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    context_id,
+                    candidate_id,
+                    batch_fingerprint,
+                    index_in_batch,
+                    requested_count,
+                    provider_name,
+                    calls_made,
+                    instruction,
+                    now,
+                ),
+            )
+        return CandidateContext(
+            candidate_id=candidate_id,
+            batch_fingerprint=batch_fingerprint,
+            index_in_batch=index_in_batch,
+            requested_count=requested_count,
+            provider_name=provider_name,
+            calls_made=calls_made,
+            instruction=instruction,
+            created_at=now,
+        )
+
+    def create_candidate_metrics(
+        self, *, candidate_id: str, result: EvaluationResult
+    ) -> CandidateMetrics:
+        metrics_id = str(uuid4())
+        data = eval_to_dict(result)
+        with self.database.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO candidate_metrics
+                    (id, candidate_id, evaluator_version, dimensions_json,
+                     issues_json, overall_score, is_heuristic, disclaimer, evaluated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    metrics_id,
+                    candidate_id,
+                    data["evaluator_version"],
+                    json.dumps(data["dimensions"], ensure_ascii=False),
+                    json.dumps(data["issues"], ensure_ascii=False),
+                    data["overall_score"],
+                    int(data["is_heuristic"]),
+                    data["disclaimer"],
+                    data["evaluated_at"],
+                ),
+            )
+        metrics = self.get_candidate_metrics(candidate_id)
+        if metrics is None:
+            raise RuntimeError("created candidate metrics could not be loaded")
+        return metrics
+
+    def get_candidate_context(self, candidate_id: str) -> CandidateContext | None:
+        with self.database.connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM candidate_contexts WHERE candidate_id = ?",
+                (candidate_id,),
+            ).fetchone()
+        return _candidate_context_from_row(row) if row is not None else None
+
+    def get_candidate_metrics(self, candidate_id: str) -> CandidateMetrics | None:
+        with self.database.connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM candidate_metrics WHERE candidate_id = ?",
+                (candidate_id,),
+            ).fetchone()
+        return _candidate_metrics_from_row(row) if row is not None else None
+
+    def list_candidates(self, chapter_id: str) -> tuple[CandidateListItem, ...]:
+        """List a chapter's candidates, newest first, with batch metadata.
+
+        Candidates created through the legacy single path have no context or
+        metrics rows, so both come back ``None`` for them; the chapter itself
+        is checked by the caller (get_chapter) before this is called.
+        """
+        with self.database.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM candidates
+                WHERE chapter_id = ?
+                ORDER BY created_at DESC, rowid DESC
+                """,
+                (chapter_id,),
+            ).fetchall()
+        return tuple(
+            CandidateListItem(
+                candidate=_candidate_from_row(row),
+                context=self.get_candidate_context(row["id"]),
+                metrics=self.get_candidate_metrics(row["id"]),
+            )
+            for row in rows
+        )
+
+    def reject_candidate(self, candidate_id: str) -> Candidate:
+        """Mark a pending candidate as rejected.
+
+        Runs in an IMMEDIATE write transaction and flips the status through a
+        conditional ``WHERE status = 'pending'`` update, so a concurrent
+        accept/reject serializes: only one caller wins the pending state and
+        the loser raises :class:`StaleCandidateStatusError` (409 upstream).
+        """
+        with self.database.transaction(immediate=True) as connection:
+            updated = connection.execute(
+                """
+                UPDATE candidates SET status = 'rejected'
+                WHERE id = ? AND status = 'pending'
+                """,
+                (candidate_id,),
+            )
+            if updated.rowcount == 0:
+                row = connection.execute(
+                    "SELECT id, status FROM candidates WHERE id = ?", (candidate_id,)
+                ).fetchone()
+                if row is None:
+                    raise RepositoryNotFoundError(
+                        f"candidate {candidate_id} was not found"
+                    )
+                raise StaleCandidateStatusError(candidate_id, row["status"])
+        return self.get_candidate(candidate_id)
+
+    def delete_candidates(self, candidate_ids: tuple[str, ...]) -> None:
+        """Delete the given candidates in one transaction (purge of a batch).
+
+        Context and metrics rows cascade via foreign keys. Empty input is a
+        no-op.
+        """
+        if not candidate_ids:
+            return
+        placeholders = ", ".join("?" for _ in candidate_ids)
+        with self.database.transaction() as connection:
+            connection.execute(
+                f"DELETE FROM candidates WHERE id IN ({placeholders})",
+                candidate_ids,
+            )
+
     def list_commits(self, chapter_id: str) -> tuple[Commit, ...]:
         with self.database.connect() as connection:
             rows = connection.execute(
@@ -429,10 +637,15 @@ class NovelRepository:
         expected_chapter_revision: int,
         state: dict[str, object],
     ) -> AcceptResult:
+        from .service import StaleCandidateError
+
         commit_id = str(uuid4())
         snapshot_id = str(uuid4())
         now = _now()
-        with self.database.transaction() as connection:
+        # IMMEDIATE takes the write lock up front so a concurrent reject (also
+        # IMMEDIATE) serializes instead of interleaving: exactly one of them
+        # wins the pending state and the loser sees the final status.
+        with self.database.transaction(immediate=True) as connection:
             candidate_row = connection.execute(
                 "SELECT * FROM candidates WHERE id = ?", (candidate_id,)
             ).fetchone()
@@ -440,7 +653,20 @@ class NovelRepository:
                 raise RepositoryNotFoundError(f"candidate {candidate_id} was not found")
             candidate = _candidate_from_row(candidate_row)
             if candidate.status != "pending":
-                raise RuntimeError(f"candidate {candidate_id} is already {candidate.status}")
+                # Not pending (already accepted/rejected): surface as a stale
+                # conflict so the API maps it to 409 instead of a generic 500.
+                chapter_row = connection.execute(
+                    "SELECT revision FROM chapters WHERE id = ?",
+                    (candidate.chapter_id,),
+                ).fetchone()
+                chapter_revision = (
+                    chapter_row["revision"]
+                    if chapter_row is not None
+                    else candidate.source_revision
+                )
+                raise StaleCandidateError(
+                    candidate.source_revision, chapter_revision
+                )
             chapter_row = connection.execute(
                 "SELECT * FROM chapters WHERE id = ?", (candidate.chapter_id,)
             ).fetchone()

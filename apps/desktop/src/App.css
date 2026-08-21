@@ -95,3 +95,34 @@
 .state-char-arrow{color:var(--accent);text-align:center;font-style:normal}
 .state-char-before{color:var(--muted);font-size:9px}
 .state-char-after{color:var(--ink);font-size:9px}
+
+/* Multi-candidate batch review */
+.candidate-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px;margin:13px 0 0;overflow-x:auto}
+.candidate-card{min-width:0;padding:13px;display:flex;flex-direction:column;gap:9px;border:1px solid var(--line);background:color-mix(in srgb,var(--paper) 80%,white);box-shadow:0 10px 25px rgba(40,35,30,.05)}
+.candidate-card.selected{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent),0 10px 25px rgba(40,35,30,.08)}
+.candidate-card-head{display:flex;justify-content:space-between;align-items:center;color:var(--accent);font-size:8px;font-weight:700;letter-spacing:.12em}.candidate-card-head small{color:var(--muted);font-weight:400;letter-spacing:0}
+.candidate-content{margin:0;max-height:180px;padding:11px;overflow:auto;white-space:pre-wrap;color:var(--ink);background:rgba(255,255,255,.12);border-left:2px solid var(--accent);font:10px/1.9 'Noto Serif SC'}
+.metrics-box{display:grid;gap:7px;padding:9px;border:1px solid var(--line);background:rgba(130,126,110,.05)}
+.metrics-disclaimer{margin:0;color:var(--muted);font-size:8px;line-height:1.55}
+.metrics-empty{display:block;color:var(--muted);font-size:8px}
+.metrics-chips{display:flex;flex-wrap:wrap;gap:4px}
+.metric-chip{padding:4px 6px;border:1px solid var(--line);background:color-mix(in srgb,var(--paper) 82%,white);font-size:8px}
+.metric-chip.pass{color:#3d6b4f;border-color:color-mix(in srgb,#3d6b4f 45%,transparent);background:color-mix(in srgb,#3d6b4f 8%,transparent)}
+.metric-chip.warn{color:#9a6a1d;border-color:color-mix(in srgb,#9a6a1d 45%,transparent);background:color-mix(in srgb,#9a6a1d 8%,transparent)}
+.metric-chip.fail{color:#a03a2a;border-color:color-mix(in srgb,#a03a2a 45%,transparent);background:color-mix(in srgb,#a03a2a 8%,transparent)}
+.metric-chip.na{color:var(--muted)}
+.issues-list{display:flex;flex-direction:column;gap:3px;margin:0;color:var(--muted);font-size:8px;line-height:1.55}.issues-list b{color:var(--ink);font-weight:700;font-size:8px;letter-spacing:.1em}
+.candidate-card-actions{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-top:2px}
+.select-button{padding:7px 0;border:1px solid var(--line);color:var(--muted);font-size:9px;background:rgba(255,255,255,.1)}
+.select-button:hover{color:var(--ink);border-color:var(--accent)}
+.select-button.selected{color:var(--accent);border-color:var(--accent);background:color-mix(in srgb,var(--accent) 7%,transparent);font-weight:600}
+.app .select-button.selected:disabled{opacity:1;filter:none;cursor:default}
+.discard-button{padding:7px 0;border:1px solid transparent;color:var(--muted);font-size:9px}
+.discard-button:hover{color:var(--accent)}
+.candidate-review .candidate-actions{grid-template-columns:1fr}
+.batch-warnings{margin:10px 0 0;color:var(--muted);font-size:8px;line-height:1.7;display:grid;gap:2px}
+.batch-warnings small{display:block;color:var(--muted);font-size:8px}
+.count-selector{display:grid;grid-template-columns:repeat(2,1fr);padding:2px;background:rgba(120,116,100,.09)}
+.count-selector button{padding:7px 2px;color:var(--muted);font-size:8px}
+.count-selector button.active{background:var(--paper);color:var(--ink);box-shadow:0 2px 7px rgba(0,0,0,.08)}
+.cost-note{margin:0;color:var(--muted);font-size:8px;line-height:1.5}

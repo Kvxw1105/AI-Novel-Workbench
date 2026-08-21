@@ -9,14 +9,23 @@ from fastapi import FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 
 from . import adapters
+from .evaluation import metrics_to_dict
 from .models import AppliedState
 from .repository import (
     NovelRepository,
     RepositoryNotFoundError,
+    StaleCandidateStatusError,
     StaleRevisionError,
 )
-from .schemas import BlueprintCreate, CandidateCreate, ChapterUpdate, ProjectCreate
+from .schemas import (
+    BlueprintCreate,
+    CandidateBatchCreate,
+    CandidateCreate,
+    ChapterUpdate,
+    ProjectCreate,
+)
 from .service import (
+    BatchModelRequestError,
     BlueprintService,
     BlueprintValidationError,
     CreationService,
@@ -243,6 +252,94 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
                 },
             ) from error
         return asdict(result)
+
+    @app.post("/api/chapters/{chapter_id}/candidates/batch")
+    def generate_candidates_batch(
+        chapter_id: str, payload: CandidateBatchCreate
+    ) -> dict[str, Any]:
+        try:
+            result = service.generate_candidates_batch(
+                chapter_id, payload.instruction.strip(), payload.count
+            )
+        except RepositoryNotFoundError:
+            raise _not_found("chapter", chapter_id) from None
+        except adapters.ModelConfigurationError:
+            # Provider config missing/invalid at request time. Keep the body
+            # generic: never expose upstream detail or the API key.
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "code": "model_configuration",
+                    "message": "真实模型供应商配置缺失或无效。",
+                },
+            ) from None
+        except BatchModelRequestError as error:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail={
+                    "code": "model_unavailable",
+                    "message": "模型供应商请求失败，请稍后重试或检查配置。",
+                    "calls_attempted": error.calls_attempted,
+                    "requested_count": payload.count,
+                },
+            ) from error
+        except adapters.ModelRequestError:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail={
+                    "code": "model_unavailable",
+                    "message": "模型供应商请求失败，请稍后重试或检查配置。",
+                },
+            ) from None
+        return {
+            "chapter_id": result.chapter.id,
+            "source_revision": result.source_revision,
+            "requested_count": result.requested_count,
+            "calls_made": result.calls_made,
+            "provider_name": result.provider_name,
+            "batch_fingerprint": result.batch_fingerprint,
+            "warnings": list(result.warnings),
+            "candidates": [
+                {
+                    **asdict(candidate),
+                    "index_in_batch": context.index_in_batch,
+                    "metrics": metrics_to_dict(metrics) if metrics is not None else None,
+                }
+                for candidate, context, metrics in result.candidates
+            ],
+        }
+
+    @app.get("/api/chapters/{chapter_id}/candidates")
+    def list_chapter_candidates(chapter_id: str) -> list[dict[str, Any]]:
+        try:
+            repository.get_chapter(chapter_id)
+        except RepositoryNotFoundError:
+            raise _not_found("chapter", chapter_id) from None
+        return [
+            {
+                "candidate": asdict(item.candidate),
+                "context": asdict(item.context) if item.context is not None else None,
+                "metrics": metrics_to_dict(item.metrics) if item.metrics is not None else None,
+            }
+            for item in repository.list_candidates(chapter_id)
+        ]
+
+    @app.post("/api/candidates/{candidate_id}/reject")
+    def reject_candidate(candidate_id: str) -> dict[str, Any]:
+        try:
+            candidate = repository.reject_candidate(candidate_id)
+        except RepositoryNotFoundError:
+            raise _not_found("candidate", candidate_id) from None
+        except StaleCandidateStatusError as error:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "candidate_not_pending",
+                    "candidate_id": error.candidate_id,
+                    "status": error.status,
+                },
+            ) from error
+        return asdict(candidate)
 
     @app.post(
         "/api/projects/{project_id}/blueprint-candidates",
