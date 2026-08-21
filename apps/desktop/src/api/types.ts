@@ -75,3 +75,53 @@ export type Health = {
   model_provider: string
 }
 
+export type BlueprintSourceFormat = 'markdown' | 'plain_text'
+
+export type BlueprintCharacter = {
+  name: string
+  role: string
+  summary: string
+}
+
+export type BlueprintChapterPlan = {
+  number: number
+  title: string
+  summary: string
+}
+
+export type BlueprintCandidateStatus = 'pending' | 'accepted' | 'rejected'
+
+export type BlueprintCandidate = {
+  id: string
+  project_id: string
+  premise: string
+  characters: BlueprintCharacter[]
+  world_rules: string[]
+  chapter_plans: BlueprintChapterPlan[]
+  source_text: string
+  source_format: BlueprintSourceFormat
+  status: BlueprintCandidateStatus
+  created_at: string
+  accepted_at: string | null
+}
+
+export type Blueprint = {
+  id: string
+  project_id: string
+  revision: number
+  premise: string
+  characters: BlueprintCharacter[]
+  world_rules: string[]
+  chapter_plans: BlueprintChapterPlan[]
+  source_text: string
+  source_format: BlueprintSourceFormat
+  candidate_id: string
+  created_at: string
+  updated_at: string
+}
+
+export type BlueprintAcceptResult = {
+  blueprint: Blueprint
+  candidate: BlueprintCandidate
+}
+

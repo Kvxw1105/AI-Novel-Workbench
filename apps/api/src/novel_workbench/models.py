@@ -67,3 +67,54 @@ class AcceptResult:
     commit: Commit
     state_snapshot: NarrativeStateSnapshot
 
+
+@dataclass(frozen=True)
+class BlueprintCharacter:
+    name: str
+    role: str
+    summary: str
+
+
+@dataclass(frozen=True)
+class BlueprintChapterPlan:
+    number: int
+    title: str
+    summary: str
+
+
+@dataclass(frozen=True)
+class BlueprintCandidate:
+    id: str
+    project_id: str
+    premise: str
+    characters: tuple[BlueprintCharacter, ...]
+    world_rules: tuple[str, ...]
+    chapter_plans: tuple[BlueprintChapterPlan, ...]
+    source_text: str
+    source_format: str
+    status: str
+    created_at: str
+    accepted_at: str | None
+
+
+@dataclass(frozen=True)
+class Blueprint:
+    id: str
+    project_id: str
+    revision: int
+    premise: str
+    characters: tuple[BlueprintCharacter, ...]
+    world_rules: tuple[str, ...]
+    chapter_plans: tuple[BlueprintChapterPlan, ...]
+    source_text: str
+    source_format: str
+    candidate_id: str
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class BlueprintAcceptResult:
+    blueprint: Blueprint
+    candidate: BlueprintCandidate
+

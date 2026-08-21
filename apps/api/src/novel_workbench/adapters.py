@@ -184,6 +184,53 @@ class OpenAICompatibleModelAdapter:
 
     def generate(self, *, chapter: Chapter, instruction: str) -> str:
         payload = self._build_payload(chapter, instruction)
+        raw = self._request(payload)
+        return self._parse_content(raw)
+
+    def normalize_outline(self, *, source_text: str, source_format: str) -> str:
+        """Ask the provider to normalize a raw outline into schema-valid JSON.
+
+        The system prompt instructs the model to output only JSON; the user
+        payload wraps the source text. The returned string is the model's JSON
+        text — schema validation happens in the service layer.
+        """
+        payload = self._build_outline_payload(source_text, source_format)
+        raw = self._request(payload)
+        return self._parse_content(raw)
+
+    def _build_outline_payload(
+        self, source_text: str, source_format: str
+    ) -> dict[str, Any]:
+        system = (
+            "你是小说大纲解析引擎。只输出符合 JSON Schema 的 JSON，"
+            "不输出任何解释。"
+        )
+        user = f"大纲（{source_format}）：\n{source_text}"
+        if len(user) > self.max_input_chars:
+            raise ModelRequestError(
+                self._sanitize(
+                    "input context exceeds the configured limit of "
+                    f"{self.max_input_chars} characters; refusing to send the "
+                    "full outline rather than silently spending on a huge prompt"
+                )
+            )
+        return {
+            "model": self.model,
+            "max_tokens": self.max_tokens,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+        }
+
+    def _request(self, payload: dict[str, Any]) -> str:
+        """Send a chat-completions payload and return the decoded body.
+
+        Centralizes the HTTP round trip shared by ``generate`` and
+        ``normalize_outline``: request construction with the API key confined
+        to the Authorization header, error mapping/sanitization, the response
+        size gate, and UTF-8 decoding.
+        """
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         url = f"{self.base_url}/chat/completions"
         request = urllib.request.Request(
@@ -231,14 +278,13 @@ class OpenAICompatibleModelAdapter:
                     )
                 )
         try:
-            raw = data.decode("utf-8")
+            return data.decode("utf-8")
         except UnicodeDecodeError as error:
             raise ModelRequestError(
                 self._sanitize(
                     "openai-compatible provider returned an undecodable response"
                 )
             ) from error
-        return self._parse_content(raw)
 
     def _build_payload(self, chapter: Chapter, instruction: str) -> dict[str, Any]:
         canon = chapter.canon_text or "（尚未有任何正文）"

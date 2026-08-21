@@ -14,8 +14,14 @@ from .repository import (
     RepositoryNotFoundError,
     StaleRevisionError,
 )
-from .schemas import CandidateCreate, ChapterUpdate, ProjectCreate
-from .service import CreationService, StaleCandidateError
+from .schemas import BlueprintCreate, CandidateCreate, ChapterUpdate, ProjectCreate
+from .service import (
+    BlueprintService,
+    BlueprintValidationError,
+    CreationService,
+    StaleBlueprintCandidateError,
+    StaleCandidateError,
+)
 
 
 def _not_found(resource: str, resource_id: str) -> HTTPException:
@@ -40,6 +46,24 @@ def _stale_revision(error: StaleRevisionError) -> HTTPException:
     )
 
 
+def _stale_blueprint_candidate(error: StaleBlueprintCandidateError) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail={
+            "code": "blueprint_candidate_not_pending",
+            "candidate_id": error.candidate_id,
+            "status": error.status,
+        },
+    )
+
+
+# starlette renamed the 422 constant to HTTP_422_UNPROCESSABLE_CONTENT in
+# newer releases, while older starlette only ships HTTP_422_UNPROCESSABLE_ENTITY.
+# A plain int keeps the schema-error status stable across both dependency
+# ranges instead of depending on which starlette version is installed.
+_HTTP_422_UNPROCESSABLE_CONTENT = 422
+
+
 def create_app(database_path: str | Path | None = None) -> FastAPI:
     resolved_path = Path(
         database_path
@@ -48,9 +72,11 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
     repository = NovelRepository(resolved_path)
     model_adapter = adapters.build_model_adapter()
     service = CreationService(repository, model_adapter)
+    blueprint_service = BlueprintService(repository, model_adapter)
     app = FastAPI(title="AI Novel Workbench Local API", version="0.1.0")
     app.state.repository = repository
     app.state.creation_service = service
+    app.state.blueprint_service = blueprint_service
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[
@@ -176,6 +202,90 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
                 },
             ) from error
         return asdict(result)
+
+    @app.post(
+        "/api/projects/{project_id}/blueprint-candidates",
+        status_code=status.HTTP_201_CREATED,
+    )
+    def generate_blueprint_candidate(
+        project_id: str, payload: BlueprintCreate
+    ) -> dict[str, Any]:
+        try:
+            candidate = blueprint_service.generate_blueprint_candidate(
+                project_id,
+                source_text=payload.source_text,
+                source_format=payload.source_format,
+            )
+        except RepositoryNotFoundError:
+            raise _not_found("project", project_id) from None
+        except BlueprintValidationError as error:
+            # The adapter produced JSON the blueprint schema rejects. Keep the
+            # validation detail (no upstream or key material can reach here).
+            raise HTTPException(
+                status_code=_HTTP_422_UNPROCESSABLE_CONTENT,
+                detail={
+                    "code": "invalid_blueprint",
+                    "message": str(error),
+                },
+            ) from error
+        except adapters.ModelConfigurationError:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "code": "model_configuration",
+                    "message": "真实模型供应商配置缺失或无效。",
+                },
+            ) from None
+        except adapters.ModelRequestError:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail={
+                    "code": "model_unavailable",
+                    "message": "模型供应商请求失败，请稍后重试或检查配置。",
+                },
+            ) from None
+        return asdict(candidate)
+
+    @app.get("/api/projects/{project_id}/blueprint-candidates")
+    def list_blueprint_candidates(project_id: str) -> list[dict[str, Any]]:
+        if repository.get_project(project_id) is None:
+            raise _not_found("project", project_id)
+        candidates = blueprint_service.list_blueprint_candidates(project_id)
+        return [asdict(candidate) for candidate in candidates]
+
+    @app.post("/api/blueprint-candidates/{blueprint_candidate_id}/accept")
+    def accept_blueprint_candidate(blueprint_candidate_id: str) -> dict[str, Any]:
+        try:
+            result = blueprint_service.accept_blueprint_candidate(
+                blueprint_candidate_id
+            )
+        except RepositoryNotFoundError:
+            raise _not_found("blueprint_candidate", blueprint_candidate_id) from None
+        except StaleBlueprintCandidateError as error:
+            raise _stale_blueprint_candidate(error) from error
+        return asdict(result)
+
+    @app.post("/api/blueprint-candidates/{blueprint_candidate_id}/reject")
+    def reject_blueprint_candidate(blueprint_candidate_id: str) -> dict[str, Any]:
+        try:
+            candidate = blueprint_service.reject_blueprint_candidate(
+                blueprint_candidate_id
+            )
+        except RepositoryNotFoundError:
+            raise _not_found("blueprint_candidate", blueprint_candidate_id) from None
+        except StaleBlueprintCandidateError as error:
+            raise _stale_blueprint_candidate(error) from error
+        return asdict(candidate)
+
+    @app.get("/api/projects/{project_id}/blueprint")
+    def get_applied_blueprint(project_id: str) -> dict[str, Any]:
+        blueprint = blueprint_service.get_applied_blueprint(project_id)
+        if blueprint is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "not_found", "resource": "blueprint"},
+            )
+        return asdict(blueprint)
 
     return app
 

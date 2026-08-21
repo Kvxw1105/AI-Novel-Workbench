@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
@@ -9,6 +10,11 @@ from uuid import uuid4
 from .database import Database
 from .models import (
     AcceptResult,
+    Blueprint,
+    BlueprintAcceptResult,
+    BlueprintCandidate,
+    BlueprintChapterPlan,
+    BlueprintCharacter,
     Candidate,
     Chapter,
     Commit,
@@ -80,6 +86,51 @@ def _snapshot_from_row(row: sqlite3.Row) -> NarrativeStateSnapshot:
         chapter_revision=row["chapter_revision"],
         state=json.loads(row["state_json"]),
         created_at=row["created_at"],
+    )
+
+
+def _blueprint_candidate_from_row(row: sqlite3.Row) -> BlueprintCandidate:
+    return BlueprintCandidate(
+        id=row["id"],
+        project_id=row["project_id"],
+        premise=row["premise"],
+        characters=tuple(
+            BlueprintCharacter(**item)
+            for item in json.loads(row["characters_json"])
+        ),
+        world_rules=tuple(json.loads(row["world_rules_json"])),
+        chapter_plans=tuple(
+            BlueprintChapterPlan(**item)
+            for item in json.loads(row["chapter_plans_json"])
+        ),
+        source_text=row["source_text"],
+        source_format=row["source_format"],
+        status=row["status"],
+        created_at=row["created_at"],
+        accepted_at=row["accepted_at"],
+    )
+
+
+def _blueprint_from_row(row: sqlite3.Row) -> Blueprint:
+    return Blueprint(
+        id=row["id"],
+        project_id=row["project_id"],
+        revision=row["revision"],
+        premise=row["premise"],
+        characters=tuple(
+            BlueprintCharacter(**item)
+            for item in json.loads(row["characters_json"])
+        ),
+        world_rules=tuple(json.loads(row["world_rules_json"])),
+        chapter_plans=tuple(
+            BlueprintChapterPlan(**item)
+            for item in json.loads(row["chapter_plans_json"])
+        ),
+        source_text=row["source_text"],
+        source_format=row["source_format"],
+        candidate_id=row["candidate_id"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
     )
 
 
@@ -372,3 +423,225 @@ class NovelRepository:
             commit=_commit_from_row(commit_row),
             state_snapshot=_snapshot_from_row(snapshot_row),
         )
+
+    # ------------------------------------------------------------------
+    # Blueprint candidates / applied blueprints
+    # ------------------------------------------------------------------
+
+    def create_blueprint_candidate(
+        self,
+        *,
+        project_id: str,
+        premise: str,
+        characters: list[BlueprintCharacter],
+        world_rules: tuple[str, ...],
+        chapter_plans: list[BlueprintChapterPlan],
+        source_text: str,
+        source_format: str,
+    ) -> BlueprintCandidate:
+        """Persist a normalized blueprint draft for a project.
+
+        The project must exist, checked inside the same transaction as the
+        insert. JSON columns are serialized with ``json.dumps(...,
+        ensure_ascii=False)`` so CJK text round-trips unchanged.
+        """
+        candidate_id = str(uuid4())
+        now = _now()
+        with self.database.transaction() as connection:
+            project_row = connection.execute(
+                "SELECT id FROM projects WHERE id = ?", (project_id,)
+            ).fetchone()
+            if project_row is None:
+                raise RepositoryNotFoundError(f"project {project_id} was not found")
+            connection.execute(
+                """
+                INSERT INTO blueprint_candidates
+                    (id, project_id, premise, characters_json, world_rules_json,
+                     chapter_plans_json, source_text, source_format, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+                """,
+                (
+                    candidate_id,
+                    project_id,
+                    premise,
+                    json.dumps(
+                        [asdict(character) for character in characters],
+                        ensure_ascii=False,
+                    ),
+                    json.dumps(list(world_rules), ensure_ascii=False),
+                    json.dumps(
+                        [asdict(plan) for plan in chapter_plans],
+                        ensure_ascii=False,
+                    ),
+                    source_text,
+                    source_format,
+                    now,
+                ),
+            )
+        return self.get_blueprint_candidate(candidate_id)
+
+    def list_blueprint_candidates(
+        self, project_id: str
+    ) -> tuple[BlueprintCandidate, ...]:
+        with self.database.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM blueprint_candidates
+                WHERE project_id = ?
+                ORDER BY created_at DESC, rowid DESC
+                """,
+                (project_id,),
+            ).fetchall()
+        return tuple(_blueprint_candidate_from_row(row) for row in rows)
+
+    def get_blueprint_candidate(self, candidate_id: str) -> BlueprintCandidate:
+        with self.database.connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM blueprint_candidates WHERE id = ?", (candidate_id,)
+            ).fetchone()
+        if row is None:
+            raise RepositoryNotFoundError(
+                f"blueprint candidate {candidate_id} was not found"
+            )
+        return _blueprint_candidate_from_row(row)
+
+    def reject_blueprint_candidate(self, candidate_id: str) -> BlueprintCandidate:
+        """Mark a pending blueprint candidate as rejected.
+
+        Runs in an IMMEDIATE write transaction and flips the status through a
+        conditional ``WHERE status = 'pending'`` update, so a concurrent
+        accept/reject serializes: only one caller wins the pending state and
+        the loser raises :class:`StaleBlueprintCandidateError` (409 upstream).
+        """
+        from .service import StaleBlueprintCandidateError
+
+        with self.database.transaction(immediate=True) as connection:
+            row = connection.execute(
+                "SELECT * FROM blueprint_candidates WHERE id = ?", (candidate_id,)
+            ).fetchone()
+            if row is None:
+                raise RepositoryNotFoundError(
+                    f"blueprint candidate {candidate_id} was not found"
+                )
+            candidate = _blueprint_candidate_from_row(row)
+            if candidate.status != "pending":
+                raise StaleBlueprintCandidateError(candidate.id, candidate.status)
+            updated = connection.execute(
+                """
+                UPDATE blueprint_candidates SET status = 'rejected'
+                WHERE id = ? AND status = 'pending'
+                """,
+                (candidate.id,),
+            )
+            if updated.rowcount == 0:  # pragma: no cover - defensive
+                current = connection.execute(
+                    "SELECT status FROM blueprint_candidates WHERE id = ?",
+                    (candidate.id,),
+                ).fetchone()
+                if current is None:
+                    raise RepositoryNotFoundError(
+                        f"blueprint candidate {candidate_id} was not found"
+                    )
+                raise StaleBlueprintCandidateError(candidate.id, current["status"])
+        return self.get_blueprint_candidate(candidate_id)
+
+    def accept_blueprint_candidate(self, candidate_id: str) -> BlueprintAcceptResult:
+        """Apply a pending blueprint candidate as the project's blueprint.
+
+        Runs as a single IMMEDIATE write transaction so concurrent accept and
+        reject calls serialize instead of racing. Arbitration happens through
+        a conditional ``WHERE status = 'pending'`` update: exactly one caller
+        wins the pending→accepted flip, and only that caller may upsert the
+        blueprint row and bump ``revision``. Losers observe the final status
+        and raise :class:`StaleBlueprintCandidateError` (409 upstream), so a
+        formal blueprint can never end up pointing at a rejected candidate.
+        Accepting a blueprint never creates or mutates chapters.
+        """
+        from .service import StaleBlueprintCandidateError
+
+        blueprint_id = str(uuid4())
+        now = _now()
+        with self.database.transaction(immediate=True) as connection:
+            row = connection.execute(
+                "SELECT * FROM blueprint_candidates WHERE id = ?", (candidate_id,)
+            ).fetchone()
+            if row is None:
+                raise RepositoryNotFoundError(
+                    f"blueprint candidate {candidate_id} was not found"
+                )
+            candidate = _blueprint_candidate_from_row(row)
+            if candidate.status != "pending":
+                raise StaleBlueprintCandidateError(candidate.id, candidate.status)
+            updated = connection.execute(
+                """
+                UPDATE blueprint_candidates SET status = 'accepted', accepted_at = ?
+                WHERE id = ? AND status = 'pending'
+                """,
+                (now, candidate.id),
+            )
+            if updated.rowcount == 0:
+                current = connection.execute(
+                    "SELECT status FROM blueprint_candidates WHERE id = ?",
+                    (candidate.id,),
+                ).fetchone()
+                if current is None:
+                    raise RepositoryNotFoundError(
+                        f"blueprint candidate {candidate_id} was not found"
+                    )
+                raise StaleBlueprintCandidateError(candidate.id, current["status"])
+            connection.execute(
+                """
+                INSERT INTO blueprints
+                    (id, project_id, revision, premise, characters_json,
+                     world_rules_json, chapter_plans_json, source_text,
+                     source_format, candidate_id, created_at, updated_at)
+                VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(project_id) DO UPDATE SET
+                    revision = revision + 1,
+                    premise = excluded.premise,
+                    characters_json = excluded.characters_json,
+                    world_rules_json = excluded.world_rules_json,
+                    chapter_plans_json = excluded.chapter_plans_json,
+                    source_text = excluded.source_text,
+                    source_format = excluded.source_format,
+                    candidate_id = excluded.candidate_id,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    blueprint_id,
+                    candidate.project_id,
+                    candidate.premise,
+                    json.dumps(
+                        [asdict(character) for character in candidate.characters],
+                        ensure_ascii=False,
+                    ),
+                    json.dumps(list(candidate.world_rules), ensure_ascii=False),
+                    json.dumps(
+                        [asdict(plan) for plan in candidate.chapter_plans],
+                        ensure_ascii=False,
+                    ),
+                    candidate.source_text,
+                    candidate.source_format,
+                    candidate.id,
+                    now,
+                    now,
+                ),
+            )
+            connection.execute(
+                "UPDATE projects SET updated_at = ? WHERE id = ?",
+                (now, candidate.project_id),
+            )
+        blueprint = self.get_applied_blueprint(candidate.project_id)
+        if blueprint is None:
+            raise RuntimeError("applied blueprint could not be loaded")
+        return BlueprintAcceptResult(
+            blueprint=blueprint,
+            candidate=self.get_blueprint_candidate(candidate.id),
+        )
+
+    def get_applied_blueprint(self, project_id: str) -> Blueprint | None:
+        with self.database.connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM blueprints WHERE project_id = ?", (project_id,)
+            ).fetchone()
+        return _blueprint_from_row(row) if row is not None else None

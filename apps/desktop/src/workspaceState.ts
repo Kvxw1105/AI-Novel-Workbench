@@ -1,5 +1,8 @@
 import type {
   AcceptResult,
+  Blueprint,
+  BlueprintAcceptResult,
+  BlueprintCandidate,
   Candidate,
   Chapter,
   NarrativeStateSnapshot,
@@ -18,6 +21,9 @@ export type WorkspaceState = {
   generating: boolean
   accepting: boolean
   pendingCandidate: Candidate | null
+  pendingBlueprint: BlueprintCandidate | null
+  appliedBlueprint: Blueprint | null
+  blueprintBusy: boolean
   lastStateSnapshot: NarrativeStateSnapshot | null
   error: string | null
 }
@@ -38,6 +44,12 @@ export type WorkspaceAction =
   | { type: 'candidateAcceptanceStarted' }
   | { type: 'candidateAccepted'; result: AcceptResult }
   | { type: 'candidateCleared' }
+  | { type: 'blueprintGenerationStarted' }
+  | { type: 'blueprintGenerated'; candidate: BlueprintCandidate }
+  | { type: 'blueprintApplyStarted' }
+  | { type: 'blueprintApplied'; projectId: string; result: BlueprintAcceptResult }
+  | { type: 'blueprintDiscarded' }
+  | { type: 'blueprintLoaded'; projectId: string; blueprint: Blueprint | null }
   | { type: 'failed'; message: string }
   | { type: 'errorCleared' }
 
@@ -53,6 +65,9 @@ export const initialWorkspaceState: WorkspaceState = {
   generating: false,
   accepting: false,
   pendingCandidate: null,
+  pendingBlueprint: null,
+  appliedBlueprint: null,
+  blueprintBusy: false,
   lastStateSnapshot: null,
   error: null,
 }
@@ -130,6 +145,9 @@ export function workspaceReducer(
         dirty: false,
         loading: false,
         pendingCandidate: null,
+        pendingBlueprint: null,
+        appliedBlueprint: null,
+        blueprintBusy: false,
         lastStateSnapshot: action.type === 'projectSelected'
           ? action.stateSnapshot ?? null
           : null,
@@ -251,6 +269,49 @@ export function workspaceReducer(
     }
     case 'candidateCleared':
       return { ...state, pendingCandidate: null }
+    case 'blueprintGenerationStarted':
+      return { ...state, blueprintBusy: true, error: null }
+    case 'blueprintGenerated': {
+      // A blueprint candidate for a project the user has since left is not
+      // surfaced against the new project; only the busy flag resets.
+      if (action.candidate.project_id !== state.activeProject?.id) {
+        return { ...state, blueprintBusy: false, error: null }
+      }
+      return {
+        ...state,
+        pendingBlueprint: action.candidate,
+        blueprintBusy: false,
+        error: null,
+      }
+    }
+    case 'blueprintApplyStarted':
+      return { ...state, blueprintBusy: true, error: null }
+    case 'blueprintApplied': {
+      // A late accept response for a project the user has since left must not
+      // paint that project's blueprint onto the current project; only the
+      // busy flag resets.
+      if (action.projectId !== state.activeProject?.id) {
+        return { ...state, blueprintBusy: false, error: null }
+      }
+      return {
+        ...state,
+        appliedBlueprint: action.result.blueprint,
+        pendingBlueprint: null,
+        blueprintBusy: false,
+        error: null,
+      }
+    }
+    case 'blueprintDiscarded':
+      return { ...state, pendingBlueprint: null, blueprintBusy: false, error: null }
+    case 'blueprintLoaded': {
+      // Same ownership guard as blueprintApplied: a load that resolves after
+      // the user switched projects must not overwrite the current project's
+      // applied blueprint.
+      if (action.projectId !== state.activeProject?.id) {
+        return { ...state, blueprintBusy: false, error: null }
+      }
+      return { ...state, appliedBlueprint: action.blueprint, blueprintBusy: false, error: null }
+    }
     case 'failed':
       return {
         ...state,
@@ -258,6 +319,7 @@ export function workspaceReducer(
         saving: false,
         generating: false,
         accepting: false,
+        blueprintBusy: false,
         error: action.message,
       }
     case 'errorCleared':
