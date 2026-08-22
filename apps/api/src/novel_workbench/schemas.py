@@ -44,6 +44,16 @@ class DirectorStepCreate(BaseModel):
     reject_on_warn: bool = False
 
 
+class DirectorRunCreate(BaseModel):
+    chapter_count: int = Field(ge=1, le=5)
+    instruction: str = Field(min_length=1, max_length=4000)
+    mode: Literal["rules", "auto"] = "auto"
+    candidate_count: int = Field(default=2, ge=2, le=3)
+    min_overall_score: float = Field(default=0.0, ge=0.0, le=1.0)
+    max_provider_calls_per_chapter: int = Field(default=3, ge=1, le=3)
+    reject_on_warn: bool = False
+
+
 class BlueprintCreate(BaseModel):
     source_text: str = Field(min_length=1, max_length=100_000)
     source_format: Literal["markdown", "plain_text"] = "markdown"

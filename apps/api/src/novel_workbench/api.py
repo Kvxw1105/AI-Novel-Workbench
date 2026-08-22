@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse
 from . import adapters
 from .backup import BackupService
 from .backup_api import create_backup_router
+from .director_run_service import DirectorRunService, DirectorRunStateError
 from .director_service import (
     DirectorBudgetExceededError,
     DirectorService,
@@ -31,6 +32,7 @@ from .schemas import (
     CandidateBatchCreate,
     CandidateCreate,
     ChapterUpdate,
+    DirectorRunCreate,
     DirectorStepCreate,
     ProjectCreate,
 )
@@ -214,12 +216,14 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
     director_service = DirectorService(
         creation_service=service, state_service=state_service
     )
+    director_run_service = DirectorRunService(repository, director_service)
     app = FastAPI(title="AI Novel Workbench Local API", version="0.1.0")
     app.state.repository = repository
     app.state.creation_service = service
     app.state.blueprint_service = blueprint_service
     app.state.state_service = state_service
     app.state.director_service = director_service
+    app.state.director_run_service = director_run_service
     backup_service = BackupService(repository.database)
     app.include_router(create_ops_router(resolved_path, model_adapter))
     app.include_router(create_backup_router(backup_service))
@@ -306,6 +310,111 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
         if snapshot is None:
             raise _not_found("narrative_state", project_id)
         return asdict(snapshot)
+
+    @app.post(
+        "/api/projects/{project_id}/director-runs",
+        status_code=status.HTTP_201_CREATED,
+    )
+    def create_director_run(
+        project_id: str, payload: DirectorRunCreate
+    ) -> dict[str, Any]:
+        try:
+            return director_run_service.create_run(
+                project_id=project_id,
+                chapter_count=payload.chapter_count,
+                instruction=payload.instruction.strip(),
+                mode=payload.mode,
+                candidate_count=payload.candidate_count,
+                min_overall_score=payload.min_overall_score,
+                max_provider_calls_per_chapter=payload.max_provider_calls_per_chapter,
+                reject_on_warn=payload.reject_on_warn,
+            )
+        except RepositoryNotFoundError:
+            raise _not_found("project", project_id) from None
+
+    @app.get("/api/director-runs/{run_id}")
+    def get_director_run(run_id: str) -> dict[str, Any]:
+        try:
+            return director_run_service.get_run(run_id)
+        except RepositoryNotFoundError:
+            raise _not_found("director_run", run_id) from None
+
+    def _run_state_conflict(error: DirectorRunStateError) -> HTTPException:
+        return HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "director_run_not_running",
+                "run_id": error.run_id,
+                "status": error.status,
+            },
+        )
+
+    @app.post("/api/director-runs/{run_id}/advance")
+    def advance_director_run(run_id: str) -> dict[str, Any]:
+        try:
+            run, result = director_run_service.advance(run_id)
+        except RepositoryNotFoundError:
+            raise _not_found("director_run", run_id) from None
+        except DirectorRunStateError as error:
+            raise _run_state_conflict(error) from error
+        except DirectorBudgetExceededError:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"code": "budget_exceeded", "message": "模型调用预算不足。"},
+            ) from None
+        except adapters.ModelConfigurationError:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "code": "model_configuration",
+                    "message": "真实模型供应商配置缺失或无效。",
+                },
+            ) from None
+        except (BatchModelRequestError, adapters.ModelRequestError):
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail={
+                    "code": "model_unavailable",
+                    "message": "模型供应商请求失败，请稍后重试或检查配置。",
+                },
+            ) from None
+        except StaleCandidateError as error:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "stale_candidate",
+                    "candidate_revision": error.candidate_revision,
+                    "chapter_revision": error.chapter_revision,
+                },
+            ) from error
+        return {"run": run, "step": _director_step_payload(state_service, result)}
+
+    @app.post("/api/director-runs/{run_id}/pause")
+    def pause_director_run(run_id: str) -> dict[str, Any]:
+        try:
+            return director_run_service.pause(run_id)
+        except RepositoryNotFoundError:
+            raise _not_found("director_run", run_id) from None
+        except DirectorRunStateError as error:
+            raise _run_state_conflict(error) from error
+
+    @app.post("/api/director-runs/{run_id}/resume")
+    def resume_director_run(run_id: str) -> dict[str, Any]:
+        try:
+            return director_run_service.resume(run_id)
+        except RepositoryNotFoundError:
+            raise _not_found("director_run", run_id) from None
+        except DirectorRunStateError as error:
+            raise _run_state_conflict(error) from error
+
+    @app.post("/api/director-runs/{run_id}/cancel")
+    def cancel_director_run(run_id: str) -> dict[str, Any]:
+        try:
+            return director_run_service.cancel(run_id)
+        except RepositoryNotFoundError:
+            raise _not_found("director_run", run_id) from None
+        except DirectorRunStateError as error:
+            raise _run_state_conflict(error) from error
 
     @app.post(
         "/api/projects/{project_id}/chapters",

@@ -125,6 +125,17 @@ powershell -ExecutionPolicy Bypass -File scripts/start-with-vault.ps1
 - `GET /api/backup/projects/{id}/export`：导出单个项目的备份包（zip），包含项目元数据、全部章节 Canon、蓝图、叙事状态快照与已应用叙事状态（含版本与规范指纹）；不含候选（正文候选与状态候选）、质量指标、密钥或日志。
 - `POST /api/backup/import`：导入备份包（multipart，字段名 `file`，文件名如 `backup.zip`）。导入永远创建为**新项目**，绝不覆盖或改写已有项目；校验失败零写入（不留半成品数据）；已应用叙事状态随导入迁移且指纹重映射到新章节 id，恢复后仍可继续生成并保持连续上下文。
 
+### 受限自动导演运行
+
+后端支持持久化的 1–5 章自动导演运行。运行器按章推进，复用单章 Director 的候选评估、Canon 提交和 Narrative State 应用链路；质量门禁、预算、冲突或供应商失败都会安全停止。客户端可在每章之间暂停、恢复或取消，API 重启后仍能读取运行步骤：
+
+- `POST /api/projects/{project_id}/director-runs`：创建受限运行。
+- `POST /api/director-runs/{run_id}/advance`：原子推进一章。
+- `GET /api/director-runs/{run_id}`：读取持久运行记录与步骤。
+- `POST /api/director-runs/{run_id}/pause|resume|cancel`：控制章间执行状态。
+
+`advance` 是有意设计的章级驱动接口；前端可以连续调用实现全自动运行，同时保留每章之间的暂停与取消边界。Token 级流式输出尚未包含在此切片中。
+
 ### 自动 Smoke Run
 
 仓库内置一条真实运行的全链路冒烟测试：用真实子进程启动 API（独占临时 SQLite 数据库 + 空闲端口），再以真实 HTTP 走通「创建项目 → 蓝图解析与应用 → 批量生成 2 候选并接受第 1 → 应用叙事状态 → 多章生成/接受（连续上下文注入）→ 重启恢复 → 导出 → 导入校验 → 新项目继续生成」全流程：
