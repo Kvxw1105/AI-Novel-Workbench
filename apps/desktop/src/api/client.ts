@@ -12,6 +12,9 @@ import type {
   ChapterUpdate,
   DirectorStepRequest,
   DirectorStepResult,
+  DirectorRun,
+  DirectorRunAdvanceResult,
+  DirectorRunRequest,
   Health,
   NarrativeStateSnapshot,
   Project,
@@ -153,6 +156,23 @@ export function createApiClient(
         method: 'POST',
         body: JSON.stringify(payload),
       }),
+    createDirectorRun: (projectId: string, payload: DirectorRunRequest) =>
+      request<DirectorRun>(`/api/projects/${projectId}/director-runs`, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    getDirectorRun: (runId: string) =>
+      request<DirectorRun>(`/api/director-runs/${runId}`),
+    advanceDirectorRun: (runId: string) =>
+      request<DirectorRunAdvanceResult>(`/api/director-runs/${runId}/advance`, {
+        method: 'POST',
+      }),
+    pauseDirectorRun: (runId: string) =>
+      request<DirectorRun>(`/api/director-runs/${runId}/pause`, { method: 'POST' }),
+    resumeDirectorRun: (runId: string) =>
+      request<DirectorRun>(`/api/director-runs/${runId}/resume`, { method: 'POST' }),
+    cancelDirectorRun: (runId: string) =>
+      request<DirectorRun>(`/api/director-runs/${runId}/cancel`, { method: 'POST' }),
   }
 }
 

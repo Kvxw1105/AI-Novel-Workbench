@@ -307,3 +307,50 @@ export type DirectorStepResult = {
   state: AppliedState | null
 }
 
+export type DirectorRunStatus = 'running' | 'advancing' | 'paused' | 'completed' | 'cancelled' | 'failed'
+
+export type DirectorRunRequest = {
+  chapter_count: number
+  instruction: string
+  mode: DirectorMode
+  candidate_count: number
+  min_overall_score: number
+  max_provider_calls_per_chapter: number
+  reject_on_warn: boolean
+}
+
+export type DirectorRunStep = {
+  id: string
+  step_number: number
+  chapter_id: string
+  status: DirectorStepStatus
+  reason_code: string
+  selected_candidate_id: string | null
+  calls_made: number
+  created_at: string
+}
+
+export type DirectorRun = {
+  id: string
+  project_id: string
+  status: DirectorRunStatus
+  requested_chapters: number
+  completed_chapters: number
+  next_chapter_number: number
+  instruction: string
+  mode: DirectorMode
+  candidate_count: number
+  min_overall_score: number
+  max_provider_calls_per_chapter: number
+  reject_on_warn: boolean
+  stop_reason: string | null
+  created_at: string
+  updated_at: string
+  steps: DirectorRunStep[]
+}
+
+export type DirectorRunAdvanceResult = {
+  run: DirectorRun
+  step: DirectorStepResult
+}
+

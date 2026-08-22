@@ -3,6 +3,7 @@ import type {
   DirectorMode,
   DirectorStepRequest,
   DirectorStepResult,
+  DirectorRunRequest,
   GeneratorCandidate,
 } from './api/types'
 
@@ -42,6 +43,23 @@ export function directorStepRequest(
     candidate_count: candidateCount,
     min_overall_score: policy.min_overall_score,
     max_provider_calls: candidateCount,
+    reject_on_warn: policy.reject_on_warn,
+  }
+}
+
+export function directorRunRequest(
+  instruction: string,
+  chapterCount: number,
+  candidateCount: 2 | 3,
+  policy: DirectorPolicy,
+): DirectorRunRequest {
+  return {
+    chapter_count: chapterCount,
+    instruction,
+    mode: 'auto',
+    candidate_count: candidateCount,
+    min_overall_score: policy.min_overall_score,
+    max_provider_calls_per_chapter: candidateCount,
     reject_on_warn: policy.reject_on_warn,
   }
 }

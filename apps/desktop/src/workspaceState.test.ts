@@ -1784,6 +1784,46 @@ describe('automatic director step', () => {
     },
   }
 
+  it('adds a newly created chapter committed by a bounded run', () => {
+    const newChapter = {
+      ...committedResult.accept!.chapter,
+      id: 'chapter-2',
+      number: 2,
+      title: '未命名章节',
+    }
+    const result: DirectorStepResult = {
+      ...committedResult,
+      chapter_id: newChapter.id,
+      accept: { ...committedResult.accept!, chapter: newChapter },
+    }
+    const next = workspaceReducer(openProject(), {
+      type: 'directorStepCommitted',
+      chapterId: newChapter.id,
+      result,
+    })
+    expect(next.activeProject?.chapters.map(chapter => chapter.id)).toEqual([
+      'chapter-1',
+      'chapter-2',
+    ])
+  })
+
+  it('refreshes a bounded run project onto its latest chapter without clearing book state', () => {
+    const opened = {
+      ...openProject(),
+      appliedBlueprint: blueprint,
+      appliedState: committedResult.state,
+    }
+    const chapterTwo = { ...project.chapters[0], id: 'chapter-2', number: 2 }
+    const next = workspaceReducer(opened, {
+      type: 'projectRefreshed',
+      project: { ...project, chapters: [...project.chapters, chapterTwo] },
+      chapterId: chapterTwo.id,
+    })
+    expect(next.activeChapterId).toBe(chapterTwo.id)
+    expect(next.appliedBlueprint).toBe(blueprint)
+    expect(next.appliedState).toBe(committedResult.state)
+  })
+
   it('flags a running step so duplicate requests are blocked', () => {
     const started = workspaceReducer(openProject(), {
       type: 'directorStepStarted',

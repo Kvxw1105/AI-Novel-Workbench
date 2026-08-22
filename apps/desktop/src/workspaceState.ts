@@ -54,6 +54,7 @@ export type WorkspaceAction =
   | { type: 'loadStarted' }
   | { type: 'projectsLoaded'; projects: Project[] }
   | { type: 'projectSelected'; project: Project; stateSnapshot?: NarrativeStateSnapshot | null }
+  | { type: 'projectRefreshed'; project: Project; chapterId: string }
   | { type: 'projectCreated'; project: Project }
   | { type: 'chapterSelected'; chapterId: string }
   | { type: 'chapterCreated'; chapter: Chapter }
@@ -178,12 +179,14 @@ export async function switchChapterFlow(
 
 
 function withChapter(project: Project, chapter: Chapter): Project {
+  const exists = project.chapters.some(current => current.id === chapter.id)
   return {
     ...project,
     updated_at: chapter.updated_at,
-    chapters: project.chapters.map(current =>
-      current.id === chapter.id ? chapter : current,
-    ),
+    chapters: (exists
+      ? project.chapters.map(current => current.id === chapter.id ? chapter : current)
+      : [...project.chapters, chapter]
+    ).toSorted((left, right) => left.number - right.number),
   }
 }
 
@@ -236,6 +239,25 @@ export function workspaceReducer(
         stateBusy: false,
         directorBusy: false,
         directorResult: null,
+        error: null,
+      }
+    }
+    case 'projectRefreshed': {
+      const activeChapter = action.project.chapters.find(
+        chapter => chapter.id === action.chapterId,
+      ) ?? action.project.chapters[0]
+      if (state.activeProject?.id !== action.project.id) {
+        return { ...state, projects: replaceProject(state.projects, action.project) }
+      }
+      return {
+        ...state,
+        projects: replaceProject(state.projects, action.project),
+        activeProject: action.project,
+        activeChapterId: activeChapter?.id ?? null,
+        draftText: activeChapter?.canon_text ?? '',
+        dirty: false,
+        candidateBatch: null,
+        selectedCandidateId: null,
         error: null,
       }
     }

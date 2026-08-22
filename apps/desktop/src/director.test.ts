@@ -4,6 +4,7 @@ import {
   DIRECTOR_THRESHOLDS,
   defaultDirectorPolicy,
   directorStepRequest,
+  directorRunRequest,
   expectedProviderCalls,
   pausedStepToCandidateBatch,
   rejectionCodeLabel,
@@ -50,6 +51,23 @@ describe('directorStepRequest', () => {
   it('reports the expected provider calls as the candidate count', () => {
     expect(expectedProviderCalls(2)).toBe(2)
     expect(expectedProviderCalls(3)).toBe(3)
+  })
+})
+
+describe('directorRunRequest', () => {
+  it('pins a bounded auto run to visible chapter and provider limits', () => {
+    expect(directorRunRequest('推进主线', 4, 2, {
+      min_overall_score: 0.6,
+      reject_on_warn: false,
+    })).toEqual({
+      chapter_count: 4,
+      instruction: '推进主线',
+      mode: 'auto',
+      candidate_count: 2,
+      min_overall_score: 0.6,
+      max_provider_calls_per_chapter: 2,
+      reject_on_warn: false,
+    })
   })
 })
 

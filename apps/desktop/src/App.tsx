@@ -8,7 +8,7 @@ import {
 
 import { ApiError, apiClient } from './api/client'
 import type {
-  AppliedState, Blueprint, CandidateBatch, Chapter, DirectorMode, DirectorStepResult, Project, ProjectCreate, Readiness, StateCandidate,
+  AppliedState, Blueprint, CandidateBatch, Chapter, DirectorMode, DirectorRun, DirectorStepResult, Project, ProjectCreate, Readiness, StateCandidate,
 } from './api/types'
 import {
   createNextChapterFlow,
@@ -20,6 +20,7 @@ import {
   DIRECTOR_THRESHOLDS,
   defaultDirectorPolicy,
   directorReasonLabel,
+  directorRunRequest,
   directorStepRequest,
   expectedProviderCalls,
   rejectionCodeLabel,
@@ -72,6 +73,10 @@ function App() {
   const [readiness, setReadiness] = useState<Readiness | null>(null)
   const [state, dispatch] = useReducer(workspaceReducer, initialWorkspaceState)
   const [batchCount, setBatchCount] = useState<2 | 3>(2)
+  const [runChapterCount, setRunChapterCount] = useState<1 | 2 | 3 | 4 | 5>(3)
+  const [directorRun, setDirectorRun] = useState<DirectorRun | null>(null)
+  const [directorRunBusy, setDirectorRunBusy] = useState(false)
+  const runControlRef = useRef<'pause' | 'cancel' | null>(null)
   // Monotonic epoch handed to the reducer so a late response of an older
   // batch generation can never overwrite a newer one.
   const batchEpochRef = useRef(0)
@@ -229,6 +234,102 @@ function App() {
     return () => window.clearTimeout(timer)
   }, [chapter, saveDraft, state.dirty, state.draftText])
 
+  const driveDirectorRun = async (started: DirectorRun) => {
+    let current = started
+    setDirectorRunBusy(true)
+    try {
+      while (current.status === 'running') {
+        const advanced = await apiClient.advanceDirectorRun(current.id)
+        current = advanced.run
+        setDirectorRun(current)
+        const refreshed = await apiClient.getProject(current.project_id)
+        dispatch({
+          type: 'projectRefreshed',
+          project: refreshed,
+          chapterId: advanced.step.chapter_id,
+        })
+        dispatch({
+          type: advanced.step.status === 'committed'
+            ? 'directorStepCommitted'
+            : 'directorStepPaused',
+          chapterId: advanced.step.chapter_id,
+          result: advanced.step,
+        })
+        if (advanced.step.status === 'committed') playTile()
+
+        const control = runControlRef.current
+        runControlRef.current = null
+        if (current.status === 'running' && control === 'pause') {
+          current = await apiClient.pauseDirectorRun(current.id)
+          setDirectorRun(current)
+        } else if (current.status === 'running' && control === 'cancel') {
+          current = await apiClient.cancelDirectorRun(current.id)
+          setDirectorRun(current)
+        }
+      }
+    } catch (error) {
+      dispatch({ type: 'failed', message: messageFromError(error) })
+      setDirectorRun(await apiClient.getDirectorRun(current.id).catch(() => current))
+    } finally {
+      setDirectorRunBusy(false)
+    }
+  }
+
+  const startDirectorRun = async () => {
+    if (!state.activeProject || directorRunBusy) return
+    if (state.dirty && !await saveDraft()) return
+    dispatch({ type: 'errorCleared' })
+    try {
+      const run = await apiClient.createDirectorRun(
+        state.activeProject.id,
+        directorRunRequest(
+          '推进未知威胁，并保持当前视角与克制悬疑语气',
+          runChapterCount,
+          batchCount,
+          directorPolicy,
+        ),
+      )
+      setDirectorRun(run)
+      await driveDirectorRun(run)
+    } catch (error) {
+      dispatch({ type: 'failed', message: messageFromError(error) })
+      setDirectorRunBusy(false)
+    }
+  }
+
+  const pauseDirectorRun = async () => {
+    if (!directorRun) return
+    if (directorRunBusy) {
+      runControlRef.current = 'pause'
+      return
+    }
+    if (directorRun.status === 'running') {
+      setDirectorRun(await apiClient.pauseDirectorRun(directorRun.id))
+    }
+  }
+
+  const cancelDirectorRun = async () => {
+    if (!directorRun) return
+    if (directorRunBusy) {
+      runControlRef.current = 'cancel'
+      return
+    }
+    if (directorRun.status === 'running' || directorRun.status === 'paused') {
+      setDirectorRun(await apiClient.cancelDirectorRun(directorRun.id))
+    }
+  }
+
+  const resumeDirectorRun = async () => {
+    if (!directorRun || directorRunBusy || directorRun.status !== 'paused') return
+    try {
+      const resumed = await apiClient.resumeDirectorRun(directorRun.id)
+      setDirectorRun(resumed)
+      await driveDirectorRun(resumed)
+    } catch (error) {
+      dispatch({ type: 'failed', message: messageFromError(error) })
+    }
+  }
+
   const generateCandidatesBatch = async () => {
     let currentChapter = chapter
     if (!currentChapter) return
@@ -353,6 +454,14 @@ function App() {
         directorPolicy={directorPolicy}
         setDirectorPolicy={setDirectorPolicy}
         onDirectorRun={() => void runDirectorStep()}
+        directorRun={directorRun}
+        directorRunBusy={directorRunBusy}
+        runChapterCount={runChapterCount}
+        setRunChapterCount={setRunChapterCount}
+        onDirectorRunStart={() => void startDirectorRun()}
+        onDirectorRunPause={() => void pauseDirectorRun()}
+        onDirectorRunResume={() => void resumeDirectorRun()}
+        onDirectorRunCancel={() => void cancelDirectorRun()}
         saving={state.saving}
         dirty={state.dirty}
         generating={state.generating}
@@ -497,6 +606,14 @@ type WorkspaceProps = {
   directorPolicy: DirectorPolicy
   setDirectorPolicy: (policy: DirectorPolicy) => void
   onDirectorRun: () => void
+  directorRun: DirectorRun | null
+  directorRunBusy: boolean
+  runChapterCount: 1 | 2 | 3 | 4 | 5
+  setRunChapterCount: (value: 1 | 2 | 3 | 4 | 5) => void
+  onDirectorRunStart: () => void
+  onDirectorRunPause: () => void
+  onDirectorRunResume: () => void
+  onDirectorRunCancel: () => void
   saving: boolean
   dirty: boolean
   generating: boolean
@@ -550,9 +667,10 @@ function Workspace(props: WorkspaceProps) {
           const addition = candidate.content.slice(props.chapter.canon_text.length).trim() || candidate.content
           const metrics = candidate.metrics
           return <article key={candidate.id} className={`candidate-card ${selected ? 'selected' : ''}`} aria-label={`候选 ${candidate.index_in_batch + 1}/${batch.requested_count}`}><div className="candidate-card-head"><span>候选 {candidate.index_in_batch + 1}/{batch.requested_count}</span><small>基于 r{candidate.source_revision}</small></div>{metrics ? <div className="metrics-box"><small className="metrics-disclaimer">{metrics.disclaimer}</small><div className="metrics-chips">{metrics.dimensions.map(dimension => <span key={dimension.name} className={`metric-chip ${dimension.status}`}>{dimension.name} {dimension.score}（{metricStatusLabel[dimension.status]}）</span>)}</div><div className="issues-list"><b>主要问题</b>{metrics.issues.length > 0 ? metrics.issues.map(issue => <span key={issue}>· {issue}</span>) : <span>未发现明显机械问题</span>}</div></div> : <small className="metrics-disclaimer metrics-empty">无质量评价（评价器未运行）</small>}<p className="candidate-content">{addition}</p><div className="candidate-card-actions">{selected ? <button className="select-button selected" disabled aria-label={`候选 ${candidate.index_in_batch + 1} 已选择`}>已选择</button> : <button className="select-button" onClick={() => props.onSelectCandidate(candidate.id)} aria-label={`选择候选 ${candidate.index_in_batch + 1}`}>选择</button>}<button className="discard-button" onClick={() => props.onDiscardCandidate(candidate.id)} aria-label={`放弃候选 ${candidate.index_in_batch + 1}`}>放弃</button></div></article>
-        })}</div><div className="candidate-actions"><button className="primary-button" disabled={!props.selectedCandidateId || props.accepting || props.dirty} onClick={props.onAccept}>{props.accepting ? <><LoaderCircle className="spin" size={15} />采纳中</> : <><GitCommitHorizontal size={15} />{props.dirty ? '等待正文保存' : '采纳所选为正文'}</>}</button></div><div className="batch-warnings"><span>已调用 {batch.calls_made} 次 · Provider: {batch.provider_name}</span>{batch.warnings.map(warning => <small key={warning}>· {warning}</small>)}</div></div> : <><div className="agent-section"><p>下一步建议</p><div className="suggestion"><span>01</span><div><b>推进未知威胁</b><small>让声音来源靠近，但暂不揭示实体。</small></div></div><div className="suggestion"><span>02</span><div><b>保持当前视角</b><small>候选继承现有正文与章节 revision。</small></div></div></div><div className="agent-section"><p>导演授权</p><div className="segmented">{([['manual','逐次审批'],['rules','规则审批'],['auto','单步全自动']] as const).map(([id, label]) => <button key={id} className={props.commitMode === id ? 'active' : ''} onClick={() => props.setCommitMode(id)}>{label}</button>)}</div>{props.commitMode !== 'manual' && <div className="director-policy"><div className="policy-row"><span>合格阈值</span><div className="threshold-selector">{DIRECTOR_THRESHOLDS.map(threshold => <button key={threshold} className={props.directorPolicy.min_overall_score === threshold ? 'active' : ''} onClick={() => props.setDirectorPolicy({ ...props.directorPolicy, min_overall_score: threshold })}>{threshold.toFixed(2)}</button>)}</div></div><div className="policy-row"><span>警告也暂停</span><button className={`policy-switch ${props.directorPolicy.reject_on_warn ? 'on' : ''}`} role="switch" aria-checked={props.directorPolicy.reject_on_warn} onClick={() => props.setDirectorPolicy({ ...props.directorPolicy, reject_on_warn: !props.directorPolicy.reject_on_warn })}><i /></button></div><small className="cost-note">预计真实调用 Provider {expectedProviderCalls(props.batchCount)} 次 · 预算 = 候选数</small><small className="mode-help">{props.commitMode === 'auto' ? '当前章单步：只处理当前一章，合格自动采纳并提交，不跨章循环；暂停即停止并转人工。' : '规则审批：合格自动 Commit 并应用叙事状态；不合格保留候选，转人工选择。'}</small></div>}</div></>}
-{props.directorResult && <div className={`director-result ${props.directorResult.status}`}><div className="director-result-head"><span className={`director-badge ${props.directorResult.status}`}>{props.directorResult.status === 'committed' ? <CircleCheck size={13} /> : <AlertCircle size={13} />}{directorReasonLabel[props.directorResult.reason.code] ?? (props.directorResult.status === 'committed' ? '已提交' : '已暂停')}</span><small>{props.directorResult.mode === 'rules' ? '规则审批' : '单步全自动'} · {props.directorResult.calls_made} 次调用 · {props.directorResult.provider_name ?? '未知供应商'}</small></div><p className="director-reason"><b>{props.directorResult.reason.code}</b>{props.directorResult.reason.detail}</p><div className="evidence-list">{props.directorResult.candidate_evidence.map(evidence => <div key={evidence.candidate.id} className="evidence-row"><span className={evidence.eligible ? 'eligible' : ''}>{evidence.eligible ? '合格' : '暂停'} · 候选 {evidence.index_in_batch != null ? evidence.index_in_batch + 1 : '—'}</span><i>overall {evidence.overall_score != null ? evidence.overall_score.toFixed(2) : '—'}</i><small>{evidence.rejection_codes.length > 0 ? evidence.rejection_codes.map(code => rejectionCodeLabel[code] ?? code).join(' · ') : '可自动采纳'}</small></div>)}</div></div>}
-        <div className="agent-run"><div className="count-selector" aria-label="选择生成候选数量">{([2, 3] as const).map(count => <button key={count} className={props.batchCount === count ? 'active' : ''} onClick={() => props.setBatchCount(count)}>{count} 个</button>)}</div><button className="primary-button" disabled={props.generating || props.directorBusy || Boolean(batch)} onClick={props.commitMode === 'manual' ? props.onGenerate : props.onDirectorRun}>{props.generating || props.directorBusy ? <><LoaderCircle className="spin" size={16} />{props.commitMode === 'manual' ? '生成中' : '导演执行中'}</> : <><Play size={16} />{props.commitMode === 'manual' ? `生成 ${props.batchCount} 个续写候选` : props.commitMode === 'rules' ? `规则审批 · ${props.batchCount} 个候选` : `当前章单步全自动 · ${props.batchCount} 个候选`}</>}</button><p className="cost-note">{batch ? `本次已调用 ${batch.provider_name} ${batch.calls_made} 次 · 无重试 · 具体费用按供应商计费` : props.commitMode === 'manual' ? `将真实调用 Provider ${props.batchCount} 次 · 无隐式重试 · 费用按配置计费` : `预计真实调用 Provider ${props.batchCount} 次 · 合格即自动 Commit · 费用按配置计费`}</p><div className="model-badge"><i />{providerLabel}</div></div>
+        })}</div><div className="candidate-actions"><button className="primary-button" disabled={!props.selectedCandidateId || props.accepting || props.dirty} onClick={props.onAccept}>{props.accepting ? <><LoaderCircle className="spin" size={15} />采纳中</> : <><GitCommitHorizontal size={15} />{props.dirty ? '等待正文保存' : '采纳所选为正文'}</>}</button></div><div className="batch-warnings"><span>已调用 {batch.calls_made} 次 · Provider: {batch.provider_name}</span>{batch.warnings.map(warning => <small key={warning}>· {warning}</small>)}</div></div> : <><div className="agent-section"><p>下一步建议</p><div className="suggestion"><span>01</span><div><b>推进未知威胁</b><small>让声音来源靠近，但暂不揭示实体。</small></div></div><div className="suggestion"><span>02</span><div><b>保持当前视角</b><small>候选继承现有正文与章节 revision。</small></div></div></div><div className="agent-section"><p>导演授权</p><div className="segmented">{([['manual','逐次审批'],['rules','规则审批'],['auto','连续自动']] as const).map(([id, label]) => <button key={id} className={props.commitMode === id ? 'active' : ''} onClick={() => props.setCommitMode(id)}>{label}</button>)}</div>{props.commitMode !== 'manual' && <div className="director-policy"><div className="policy-row"><span>合格阈值</span><div className="threshold-selector">{DIRECTOR_THRESHOLDS.map(threshold => <button key={threshold} className={props.directorPolicy.min_overall_score === threshold ? 'active' : ''} onClick={() => props.setDirectorPolicy({ ...props.directorPolicy, min_overall_score: threshold })}>{threshold.toFixed(2)}</button>)}</div></div><div className="policy-row"><span>警告也暂停</span><button className={`policy-switch ${props.directorPolicy.reject_on_warn ? 'on' : ''}`} role="switch" aria-checked={props.directorPolicy.reject_on_warn} onClick={() => props.setDirectorPolicy({ ...props.directorPolicy, reject_on_warn: !props.directorPolicy.reject_on_warn })}><i /></button></div><small className="cost-note">预计每章真实调用 Provider {expectedProviderCalls(props.batchCount)} 次 · 预算 = 候选数</small><small className="mode-help">{props.commitMode === 'auto' ? '连续自动：按章生成、评估、Commit 并应用叙事状态；每章结束后均可暂停或取消。' : '规则审批：合格自动 Commit 并应用叙事状态；不合格保留候选，转人工选择。'}</small></div>}</div></>}
+{props.directorResult && <div className={`director-result ${props.directorResult.status}`}><div className="director-result-head"><span className={`director-badge ${props.directorResult.status}`}>{props.directorResult.status === 'committed' ? <CircleCheck size={13} /> : <AlertCircle size={13} />}{directorReasonLabel[props.directorResult.reason.code] ?? (props.directorResult.status === 'committed' ? '已提交' : '已暂停')}</span><small>{props.directorResult.mode === 'rules' ? '规则审批' : '连续自动'} · {props.directorResult.calls_made} 次调用 · {props.directorResult.provider_name ?? '未知供应商'}</small></div><p className="director-reason"><b>{props.directorResult.reason.code}</b>{props.directorResult.reason.detail}</p><div className="evidence-list">{props.directorResult.candidate_evidence.map(evidence => <div key={evidence.candidate.id} className="evidence-row"><span className={evidence.eligible ? 'eligible' : ''}>{evidence.eligible ? '合格' : '暂停'} · 候选 {evidence.index_in_batch != null ? evidence.index_in_batch + 1 : '—'}</span><i>overall {evidence.overall_score != null ? evidence.overall_score.toFixed(2) : '—'}</i><small>{evidence.rejection_codes.length > 0 ? evidence.rejection_codes.map(code => rejectionCodeLabel[code] ?? code).join(' · ') : '可自动采纳'}</small></div>)}</div></div>}
+        {props.commitMode === 'auto' && <div className="bounded-run"><div className="bounded-run-head"><span>连续创作</span><small>{props.directorRun ? `${props.directorRun.completed_chapters}/${props.directorRun.requested_chapters} 章 · ${props.directorRun.status}` : '最多 5 章'}</small></div><div className="chapter-count-selector">{([1, 2, 3, 4, 5] as const).map(count => <button key={count} disabled={props.directorRunBusy} className={props.runChapterCount === count ? 'active' : ''} onClick={() => props.setRunChapterCount(count)}>{count}</button>)}</div>{props.directorRun && <div className="run-progress"><i style={{ width: `${props.directorRun.completed_chapters / props.directorRun.requested_chapters * 100}%` }} /><span>{props.directorRun.stop_reason ?? (props.directorRun.status === 'completed' ? '全部章节已提交' : '章间可暂停或取消')}</span></div>}<div className="run-controls">{props.directorRun?.status === 'paused' && <button onClick={props.onDirectorRunResume}>继续</button>}{props.directorRunBusy && <button onClick={props.onDirectorRunPause}>本章后暂停</button>}{props.directorRun && ['running', 'advancing', 'paused'].includes(props.directorRun.status) && <button onClick={props.onDirectorRunCancel}>取消</button>}</div></div>}
+        <div className="agent-run"><div className="count-selector" aria-label="选择生成候选数量">{([2, 3] as const).map(count => <button key={count} className={props.batchCount === count ? 'active' : ''} onClick={() => props.setBatchCount(count)}>{count} 个</button>)}</div><button className="primary-button" disabled={props.generating || props.directorBusy || props.directorRunBusy || Boolean(batch)} onClick={props.commitMode === 'manual' ? props.onGenerate : props.commitMode === 'rules' ? props.onDirectorRun : props.onDirectorRunStart}>{props.generating || props.directorBusy || props.directorRunBusy ? <><LoaderCircle className="spin" size={16} />{props.commitMode === 'manual' ? '生成中' : props.directorRunBusy && props.directorRun ? `连续创作 ${props.directorRun.completed_chapters + 1}/${props.directorRun.requested_chapters}` : '导演执行中'}</> : <><Play size={16} />{props.commitMode === 'manual' ? `生成 ${props.batchCount} 个续写候选` : props.commitMode === 'rules' ? `规则审批 · ${props.batchCount} 个候选` : `连续创作 ${props.runChapterCount} 章`}</>}</button><p className="cost-note">{batch ? `本次已调用 ${batch.provider_name} ${batch.calls_made} 次 · 无重试 · 具体费用按供应商计费` : props.commitMode === 'manual' ? `将真实调用 Provider ${props.batchCount} 次 · 无隐式重试 · 费用按配置计费` : props.commitMode === 'auto' ? `上限 ${props.runChapterCount * props.batchCount} 次调用 · 每章完成后可安全停止` : `预计真实调用 Provider ${props.batchCount} 次 · 合格即自动 Commit · 费用按配置计费`}</p><div className="model-badge"><i />{providerLabel}</div></div>
       </aside>
     </div>
     <footer className="state-diff"><div><GitCommitHorizontal size={16} /><span><b>State Diff</b><small>{selectedCandidate ? `候选 ${selectedCandidate.index_in_batch + 1} 已选中 · 尚未进入 Canon` : batch ? '候选尚未进入 Canon' : props.lastState ? `revision ${props.lastState.chapter_revision} 已提交` : '等待第一次 Commit'}</small></span></div><div className="diff-items">{selectedCandidate ? <span><i className="plus">+</i>{selectedAddition.replace(/\s/g, '').length} 字待审内容</span> : batch ? <span><i>~</i>{batch.candidates.length} 个候选中</span> : props.lastState ? <><span><i className="plus">+</i>{props.lastState.state.word_count} 字 Canon</span><span><i>~</i>{props.lastState.state.introduced_facts[0] || '状态已更新'}</span></> : <span>暂无状态变更</span>}</div>{selectedCandidate && <button disabled={props.accepting || props.dirty} onClick={props.onAccept}>审阅并 Commit</button>}</footer>

@@ -843,3 +843,40 @@ describe('automatic director step API', () => {
     })
   })
 })
+
+
+describe('bounded director run API', () => {
+  const run = {
+    id: 'run-1', project_id: 'project-1', status: 'running' as const,
+    requested_chapters: 3, completed_chapters: 0, next_chapter_number: 1,
+    instruction: '推进主线', mode: 'auto' as const, candidate_count: 2,
+    min_overall_score: 0.6, max_provider_calls_per_chapter: 2,
+    reject_on_warn: false, stop_reason: null,
+    created_at: '2026-08-22T00:00:00Z', updated_at: '2026-08-22T00:00:00Z', steps: [],
+  }
+
+  it('creates, reads, advances, pauses, resumes, and cancels a run', async () => {
+    const fetcher = vi.fn().mockImplementation(async () =>
+      new Response(JSON.stringify(run), { status: 200 }))
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    await client.createDirectorRun('project-1', {
+      chapter_count: 3, instruction: '推进主线', mode: 'auto', candidate_count: 2,
+      min_overall_score: 0.6, max_provider_calls_per_chapter: 2, reject_on_warn: false,
+    })
+    await client.getDirectorRun('run-1')
+    await client.advanceDirectorRun('run-1')
+    await client.pauseDirectorRun('run-1')
+    await client.resumeDirectorRun('run-1')
+    await client.cancelDirectorRun('run-1')
+
+    expect(fetcher.mock.calls.map(call => [call[0], (call[1] as RequestInit).method])).toEqual([
+      ['http://127.0.0.1:8765/api/projects/project-1/director-runs', 'POST'],
+      ['http://127.0.0.1:8765/api/director-runs/run-1', undefined],
+      ['http://127.0.0.1:8765/api/director-runs/run-1/advance', 'POST'],
+      ['http://127.0.0.1:8765/api/director-runs/run-1/pause', 'POST'],
+      ['http://127.0.0.1:8765/api/director-runs/run-1/resume', 'POST'],
+      ['http://127.0.0.1:8765/api/director-runs/run-1/cancel', 'POST'],
+    ])
+  })
+})
