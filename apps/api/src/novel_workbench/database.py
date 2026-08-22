@@ -147,19 +147,21 @@ CREATE TABLE IF NOT EXISTS candidate_metrics (
 CREATE TABLE IF NOT EXISTS director_runs (
     id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-    status TEXT NOT NULL CHECK(status IN ('running', 'advancing', 'paused', 'completed', 'cancelled', 'failed')),
+    status TEXT NOT NULL CHECK(status IN ('running', 'advancing', 'paused', 'completed', 'cancelled', 'failed', 'awaiting_approval')),
     requested_chapters INTEGER NOT NULL CHECK(requested_chapters BETWEEN 1 AND 5),
     completed_chapters INTEGER NOT NULL DEFAULT 0,
     next_chapter_number INTEGER NOT NULL,
     instruction TEXT NOT NULL,
-    mode TEXT NOT NULL CHECK(mode IN ('rules', 'auto')),
+    mode TEXT NOT NULL CHECK(mode IN ('rules', 'auto', 'manual')),
     candidate_count INTEGER NOT NULL,
     min_overall_score REAL NOT NULL,
     max_provider_calls_per_chapter INTEGER NOT NULL,
     reject_on_warn INTEGER NOT NULL DEFAULT 0,
     stop_reason TEXT,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    stop_request TEXT,
+    last_event_sequence INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS director_run_steps (
@@ -167,12 +169,31 @@ CREATE TABLE IF NOT EXISTS director_run_steps (
     run_id TEXT NOT NULL REFERENCES director_runs(id) ON DELETE CASCADE,
     step_number INTEGER NOT NULL,
     chapter_id TEXT NOT NULL REFERENCES chapters(id) ON DELETE CASCADE,
-    status TEXT NOT NULL CHECK(status IN ('committed', 'paused')),
+    status TEXT NOT NULL CHECK(status IN ('committed', 'paused', 'awaiting_approval')),
     reason_code TEXT NOT NULL,
     selected_candidate_id TEXT,
     calls_made INTEGER NOT NULL,
     created_at TEXT NOT NULL,
     UNIQUE(run_id, step_number)
+);
+
+CREATE TABLE IF NOT EXISTS director_events (
+    run_id TEXT NOT NULL REFERENCES director_runs(id) ON DELETE CASCADE,
+    sequence INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    chapter_id TEXT,
+    chapter_number INTEGER,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, sequence)
+);
+
+CREATE TABLE IF NOT EXISTS director_run_pending_approvals (
+    run_id TEXT PRIMARY KEY REFERENCES director_runs(id) ON DELETE CASCADE,
+    candidate_id TEXT NOT NULL UNIQUE REFERENCES candidates(id),
+    chapter_id TEXT NOT NULL REFERENCES chapters(id) ON DELETE CASCADE,
+    chapter_number INTEGER NOT NULL,
+    created_at TEXT NOT NULL
 );
 """
 
@@ -232,6 +253,104 @@ class Database:
                 except sqlite3.OperationalError as error:
                     if "duplicate column name" not in str(error):
                         raise
+            self._migrate_director_run_schema_v2(connection)
+
+    @staticmethod
+    def _migrate_director_run_schema_v2(connection: sqlite3.Connection) -> None:
+        """Rebuild the director-run tables with the v2 shape.
+
+        v2 widens the status/mode CHECK constraints (new ``awaiting_approval``
+        status and ``manual`` mode), adds ``stop_request`` and
+        ``last_event_sequence`` to ``director_runs``, and relaxes the step
+        status check. SQLite cannot alter CHECK constraints or add columns
+        mid-table, so old databases are rebuilt in place: every existing row
+        is preserved and new columns default (``stop_request`` NULL, sequence
+        0). Fresh databases already carry the v2 shape and skip this entirely
+        (the ``stop_request`` column is present).
+        """
+        columns = {
+            row[1]
+            for row in connection.execute("PRAGMA table_info(director_runs)")
+        }
+        if "stop_request" in columns:
+            return
+
+        connection.execute("PRAGMA foreign_keys = OFF")
+        try:
+            connection.execute(
+                """
+                CREATE TABLE director_runs_v2 (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    status TEXT NOT NULL CHECK(status IN ('running', 'advancing', 'paused', 'completed', 'cancelled', 'failed', 'awaiting_approval')),
+                    requested_chapters INTEGER NOT NULL CHECK(requested_chapters BETWEEN 1 AND 5),
+                    completed_chapters INTEGER NOT NULL DEFAULT 0,
+                    next_chapter_number INTEGER NOT NULL,
+                    instruction TEXT NOT NULL,
+                    mode TEXT NOT NULL CHECK(mode IN ('rules', 'auto', 'manual')),
+                    candidate_count INTEGER NOT NULL,
+                    min_overall_score REAL NOT NULL,
+                    max_provider_calls_per_chapter INTEGER NOT NULL,
+                    reject_on_warn INTEGER NOT NULL DEFAULT 0,
+                    stop_reason TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    stop_request TEXT,
+                    last_event_sequence INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+            connection.execute(
+                """
+                INSERT INTO director_runs_v2 (
+                    id, project_id, status, requested_chapters, completed_chapters,
+                    next_chapter_number, instruction, mode, candidate_count,
+                    min_overall_score, max_provider_calls_per_chapter,
+                    reject_on_warn, stop_reason, created_at, updated_at
+                )
+                SELECT id, project_id, status, requested_chapters, completed_chapters,
+                    next_chapter_number, instruction, mode, candidate_count,
+                    min_overall_score, max_provider_calls_per_chapter,
+                    reject_on_warn, stop_reason, created_at, updated_at
+                FROM director_runs
+                """
+            )
+            connection.execute("DROP TABLE director_runs")
+            connection.execute("ALTER TABLE director_runs_v2 RENAME TO director_runs")
+
+            connection.execute(
+                """
+                CREATE TABLE director_run_steps_v2 (
+                    id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL REFERENCES director_runs(id) ON DELETE CASCADE,
+                    step_number INTEGER NOT NULL,
+                    chapter_id TEXT NOT NULL REFERENCES chapters(id) ON DELETE CASCADE,
+                    status TEXT NOT NULL CHECK(status IN ('committed', 'paused', 'awaiting_approval')),
+                    reason_code TEXT NOT NULL,
+                    selected_candidate_id TEXT,
+                    calls_made INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(run_id, step_number)
+                )
+                """
+            )
+            connection.execute(
+                """
+                INSERT INTO director_run_steps_v2 (
+                    id, run_id, step_number, chapter_id, status, reason_code,
+                    selected_candidate_id, calls_made, created_at
+                )
+                SELECT id, run_id, step_number, chapter_id, status, reason_code,
+                    selected_candidate_id, calls_made, created_at
+                FROM director_run_steps
+                """
+            )
+            connection.execute("DROP TABLE director_run_steps")
+            connection.execute(
+                "ALTER TABLE director_run_steps_v2 RENAME TO director_run_steps"
+            )
+        finally:
+            connection.execute("PRAGMA foreign_keys = ON")
 
     @staticmethod
     def _add_canon_fingerprint_columns(connection: sqlite3.Connection) -> None:

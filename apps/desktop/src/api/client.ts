@@ -11,11 +11,12 @@ import type {
   CandidateListItem,
   Chapter,
   ChapterUpdate,
-  DirectorStepRequest,
-  DirectorStepResult,
   DirectorRun,
   DirectorRunAdvanceResult,
+  DirectorRunEvent,
   DirectorRunRequest,
+  DirectorStepRequest,
+  DirectorStepResult,
   Health,
   NarrativeStateSnapshot,
   Project,
@@ -170,6 +171,12 @@ export function createApiClient(
       onToken: (text: string) => void,
       signal?: AbortSignal,
     ) => streamCandidateRequest(baseUrl, chapterId, instruction, onToken, fetcher, signal),
+    directorRunEvents: (
+      runId: string,
+      after: number,
+      onEvent: (event: DirectorRunEvent) => void,
+      signal?: AbortSignal,
+    ) => directorRunEventsRequest(baseUrl, runId, after, onEvent, fetcher, signal),
     getDirectorRun: (runId: string) =>
       request<DirectorRun>(`/api/director-runs/${runId}`),
     advanceDirectorRun: (runId: string) =>
@@ -189,11 +196,49 @@ export function createApiClient(
 export const apiClient = createApiClient()
 
 
-/** Stream events emitted by the SSE candidate endpoint. */
+/** Stream event payload from the candidate SSE endpoint. */
 type StreamEvent =
   | { event: 'token'; text: string }
   | { event: 'done'; candidate: Candidate }
   | { event: 'error'; code: string; message: string }
+
+
+/** A JSON payload carried by one SSE ``data:`` line. */
+type SseMessage = { event: string } & Record<string, unknown>
+
+
+/** Pull JSON payloads out of an SSE response body, one per ``data:`` line,
+ *  as they arrive. Non-JSON keep-alive/padding lines are ignored. */
+async function* readSseMessages(
+  response: Response,
+): AsyncGenerator<SseMessage> {
+  if (!response.body) {
+    throw new ApiError(502, { code: 'stream_unavailable', message: '无法读取流式响应。' })
+  }
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      let newlineIndex: number
+      while ((newlineIndex = buffer.indexOf('\n')) !== -1) {
+        const line = buffer.slice(0, newlineIndex).replace(/\r$/, '')
+        buffer = buffer.slice(newlineIndex + 1)
+        if (!line.startsWith('data: ')) continue
+        try {
+          yield JSON.parse(line.slice('data: '.length)) as SseMessage
+        } catch {
+          // Not JSON: keep-alive or padding; skip.
+        }
+      }
+    }
+  } finally {
+    reader.releaseLock()
+  }
+}
 
 
 /** Consume the SSE stream of ``POST /api/chapters/{id}/candidates/stream``.
@@ -229,40 +274,50 @@ async function streamCandidateRequest(
     }
     throw new ApiError(response.status, detail)
   }
-  if (!response.body) {
-    throw new ApiError(502, { code: 'stream_unavailable', message: '无法读取流式响应。' })
-  }
-
-  const reader = response.body.getReader()
-  const decoder = new TextDecoder()
-  let buffer = ''
-  try {
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      let newlineIndex: number
-      while ((newlineIndex = buffer.indexOf('\n')) !== -1) {
-        const line = buffer.slice(0, newlineIndex).replace(/\r$/, '')
-        buffer = buffer.slice(newlineIndex + 1)
-        if (!line.startsWith('data: ')) continue
-        let event: StreamEvent
-        try {
-          event = JSON.parse(line.slice('data: '.length)) as StreamEvent
-        } catch {
-          continue
-        }
-        if (event.event === 'token') {
-          onToken(event.text)
-        } else if (event.event === 'done') {
-          return event.candidate
-        } else {
-          throw new ApiError(502, { code: event.code, message: event.message })
-        }
-      }
+  for await (const raw of readSseMessages(response)) {
+    const event = raw as unknown as StreamEvent
+    if (event.event === 'token') {
+      onToken(event.text)
+    } else if (event.event === 'done') {
+      return event.candidate
+    } else {
+      throw new ApiError(502, { code: event.code, message: event.message })
     }
-  } finally {
-    reader.releaseLock()
   }
   throw new ApiError(502, { code: 'stream_ended', message: '流在完成前意外结束。' })
+}
+
+
+/** Subscribe to a director run's event ledger.
+
+ *  ``after`` is the client's last seen sequence: the server first replays
+ *  every missed event (catch-up after a refresh or disconnect), then
+ *  live-tails. The promise settles when the stream ends (terminal run or
+ *  disconnect); aborting ``signal`` rejects with the AbortError so the caller
+ *  can resubscribe from its new cursor. Sequences are monotonic per run, so
+ *  replay + tail can never duplicate or skip. */
+async function directorRunEventsRequest(
+  baseUrl: string,
+  runId: string,
+  after: number,
+  onEvent: (event: DirectorRunEvent) => void,
+  fetcher: Fetcher,
+  signal?: AbortSignal,
+): Promise<void> {
+  const response = await fetcher(
+    `${baseUrl}/api/director-runs/${runId}/events?after=${after}`,
+    { method: 'GET', signal },
+  )
+  if (!response.ok) {
+    let detail: unknown = null
+    try {
+      detail = await response.json()
+    } catch {
+      detail = null
+    }
+    throw new ApiError(response.status, detail)
+  }
+  for await (const raw of readSseMessages(response)) {
+    onEvent(raw as unknown as DirectorRunEvent)
+  }
 }

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import collections.abc
 from dataclasses import dataclass
 from typing import Any
 
@@ -82,10 +83,12 @@ class DirectorService:
 
     STATUS_COMMITTED = "committed"
     STATUS_PAUSED = "paused"
+    STATUS_AWAITING = "awaiting_approval"
 
     REASON_WINNER = "winner_selected"
     REASON_NO_ELIGIBLE = "no_eligible_candidate"
     REASON_BUDGET = "budget_exceeded"
+    REASON_AWAITING = "awaiting_approval"
 
     CODE_NO_METRICS = "no_metrics"
     CODE_INVALID_METRICS = "invalid_metrics"
@@ -113,26 +116,184 @@ class DirectorService:
         max_provider_calls: int,
         reject_on_warn: bool,
     ) -> DirectorStepResult:
-        """Run one director step.
+        """Run one automatic director step.
 
-        Raises :class:`DirectorBudgetExceededError` before any provider call
-        when ``candidate_count > max_provider_calls`` (a batch always makes
-        exactly ``candidate_count`` calls, so a partial run is impossible).
-        ``RepositoryNotFoundError`` propagates for a missing chapter.
+        Generates the batch, judges every candidate, accepts exactly the best
+        eligible one (auto-completing the single-chapter step with a Commit
+        and a narrative-state update). Raises
+        :class:`DirectorBudgetExceededError` before any provider call when
+        ``candidate_count > max_provider_calls``. ``RepositoryNotFoundError``
+        propagates for a missing chapter.
+        """
+        batch, verdicts, eligible = self._generate_and_judge(
+            chapter_id=chapter_id,
+            instruction=instruction,
+            candidate_count=candidate_count,
+            min_overall_score=min_overall_score,
+            max_provider_calls=max_provider_calls,
+            reject_on_warn=reject_on_warn,
+        )
+        return self._auto_outcome(
+            batch,
+            verdicts,
+            eligible,
+            mode=mode,
+            min_overall_score=min_overall_score,
+            max_provider_calls=max_provider_calls,
+            reject_on_warn=reject_on_warn,
+        )
+
+    def manual_step(
+        self,
+        *,
+        chapter_id: str,
+        instruction: str,
+        mode: str,
+        candidate_count: int,
+        min_overall_score: float,
+        max_provider_calls: int,
+        reject_on_warn: bool,
+        on_token: collections.abc.Callable[[int, str], None] | None = None,
+    ) -> DirectorStepResult:
+        """Generate and judge WITHOUT committing.
+
+        Used by the driver for manual-approval runs: the best eligible
+        candidate (if any) is surfaced for the author
+        (``status="awaiting_approval"``, ``selected_candidate_id`` set) and
+        Canon is left untouched; when nothing is eligible the step pauses
+        (``status="paused"``, ``reason_code="no_eligible_candidate"``).
+        ``on_token(index, fragment)`` receives live generation fragments per
+        candidate, which the driver turns into ``token`` ledger events.
         """
         if candidate_count > max_provider_calls:
             raise DirectorBudgetExceededError(candidate_count, max_provider_calls)
 
         batch = self.creation_service.generate_candidates_batch(
-            chapter_id, instruction, candidate_count
+            chapter_id, instruction, candidate_count, on_token=on_token
         )
         verdicts = [
             self._build_verdict(item, min_overall_score, reject_on_warn)
             for item in batch.candidates
         ]
         eligible = [verdict for verdict in verdicts if verdict.eligible]
+        winner = self._pick_winner(eligible)
+        if winner is None:
+            return DirectorStepResult(
+                status=self.STATUS_PAUSED,
+                reason_code=self.REASON_NO_ELIGIBLE,
+                reason_detail=self._paused_detail(verdicts),
+                chapter_id=batch.chapter.id,
+                mode=mode,
+                batch_id=batch.batch_id,
+                source_revision=batch.source_revision,
+                requested_count=batch.requested_count,
+                calls_made=batch.calls_made,
+                provider_name=batch.provider_name,
+                min_overall_score=min_overall_score,
+                max_provider_calls=max_provider_calls,
+                reject_on_warn=reject_on_warn,
+                selected_candidate_id=None,
+                candidates=tuple(verdicts),
+                accept=None,
+                applied_state=None,
+            )
+        return DirectorStepResult(
+            status=self.STATUS_AWAITING,
+            reason_code=self.REASON_AWAITING,
+            reason_detail=(
+                f"选出得分最高候选（overall {winner.overall_score:.3f}），"
+                "等待作者审阅；Canon 尚未改变。"
+            ),
+            chapter_id=batch.chapter.id,
+            mode=mode,
+            batch_id=batch.batch_id,
+            source_revision=batch.source_revision,
+            requested_count=batch.requested_count,
+            calls_made=batch.calls_made,
+            provider_name=batch.provider_name,
+            min_overall_score=min_overall_score,
+            max_provider_calls=max_provider_calls,
+            reject_on_warn=reject_on_warn,
+            selected_candidate_id=winner.candidate.id,
+            candidates=tuple(verdicts),
+            accept=None,
+            applied_state=None,
+        )
 
+    def _generate_and_judge(
+        self,
+        *,
+        chapter_id: str,
+        instruction: str,
+        candidate_count: int,
+        min_overall_score: float,
+        max_provider_calls: int,
+        reject_on_warn: bool,
+        on_token: collections.abc.Callable[[int, str], None] | None = None,
+    ) -> tuple[Any, list[CandidateVerdict], list[CandidateVerdict]]:
+        """Shared batch generation + eligibility judgement for both the
+        automatic and the manual step."""
+        if candidate_count > max_provider_calls:
+            raise DirectorBudgetExceededError(candidate_count, max_provider_calls)
+
+        batch = self.creation_service.generate_candidates_batch(
+            chapter_id, instruction, candidate_count, on_token=on_token
+        )
+        verdicts = [
+            self._build_verdict(item, min_overall_score, reject_on_warn)
+            for item in batch.candidates
+        ]
+        eligible = [verdict for verdict in verdicts if verdict.eligible]
+        return batch, verdicts, eligible
+
+    @staticmethod
+    def _pick_winner(
+        eligible: list[CandidateVerdict],
+    ) -> CandidateVerdict | None:
         if not eligible:
+            return None
+        # Highest overall score wins; ties are broken by batch generation
+        # order (index ascending — the earliest candidate in the batch).
+        return min(
+            eligible,
+            key=lambda verdict: (
+                -verdict.overall_score,
+                verdict.index_in_batch if verdict.index_in_batch is not None else 0,
+            ),
+        )
+
+    def _accept_winner(
+        self, candidate_id: str
+    ) -> tuple[AcceptResult, AppliedState | None, str]:
+        """Accept a candidate exactly once and (best-effort) apply the
+        narrative-state candidate for the new Canon. Never raises on the
+        state step, so a committed accept is never rolled back by it."""
+        accept = self.creation_service.accept_candidate(candidate_id)
+        applied = None
+        state_note = ""
+        if accept.state_candidate is not None:
+            try:
+                state_accept = self.state_service.accept_state_candidate(
+                    accept.state_candidate.id
+                )
+                applied = state_accept.applied_state
+            except Exception as error:  # noqa: BLE001 - never fail a committed accept
+                state_note = f"叙事状态自动应用失败：{error.__class__.__name__}。"
+        return accept, applied, state_note
+
+    def _auto_outcome(
+        self,
+        batch: Any,
+        verdicts: list[CandidateVerdict],
+        eligible: list[CandidateVerdict],
+        *,
+        mode: str,
+        min_overall_score: float,
+        max_provider_calls: int,
+        reject_on_warn: bool,
+    ) -> DirectorStepResult:
+        winner = self._pick_winner(eligible)
+        if winner is None:
             return DirectorStepResult(
                 status=self.STATUS_PAUSED,
                 reason_code=self.REASON_NO_ELIGIBLE,
@@ -153,29 +314,9 @@ class DirectorService:
                 applied_state=None,
             )
 
-        # Highest overall score wins; ties are broken by batch generation
-        # order (index ascending — the earliest candidate in the batch).
-        winner = min(
-            eligible,
-            key=lambda verdict: (
-                -verdict.overall_score,
-                verdict.index_in_batch if verdict.index_in_batch is not None else 0,
-            ),
-        )
-
         # Accept exactly once: commits the winner and (with a state service
         # wired in) auto-creates a pending state candidate for the new Canon.
-        accept = self.creation_service.accept_candidate(winner.candidate.id)
-        applied = None
-        state_note = ""
-        if accept.state_candidate is not None:
-            try:
-                state_accept = self.state_service.accept_state_candidate(
-                    accept.state_candidate.id
-                )
-                applied = state_accept.applied_state
-            except Exception as error:  # noqa: BLE001 - never fail a committed accept
-                state_note = f"叙事状态自动应用失败：{error.__class__.__name__}。"
+        accept, applied, state_note = self._accept_winner(winner.candidate.id)
 
         detail = (
             f"从 {len(eligible)} 个合格候选中选出得分最高者"

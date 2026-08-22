@@ -1263,3 +1263,161 @@ class NovelRepository:
                 (project_id,),
             ).fetchone()
         return _applied_state_from_row(row) if row is not None else None
+
+
+class DirectorEventLedger:
+    """Append-only, per-run ordered event ledger.
+
+    ``sequence`` is derived from the existing maximum inside the same
+    immediate transaction as the insert, so two concurrent appends serialize
+    on the SQLite write lock and can never produce a duplicate or a gap.
+    Payloads are stored as JSON and re-read as dicts; secrets are never
+    written here by construction (upper layers build the payloads).
+    """
+
+    def __init__(self, database: "Database") -> None:
+        self.database = database
+
+    def append(
+        self,
+        *,
+        run_id: str,
+        event_type: str,
+        chapter_id: str | None = None,
+        chapter_number: int | None = None,
+        payload: dict | None = None,
+        created_at: str | None = None,
+    ) -> int:
+        now = created_at or _now()
+        with self.database.transaction(immediate=True) as connection:
+            row = connection.execute(
+                "SELECT COALESCE(MAX(sequence), 0) + 1 FROM director_events "
+                "WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            sequence = int(row[0])
+            connection.execute(
+                """
+                INSERT INTO director_events
+                    (run_id, sequence, event_type, chapter_id, chapter_number,
+                     payload_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    sequence,
+                    event_type,
+                    chapter_id,
+                    chapter_number,
+                    json.dumps(payload or {}, ensure_ascii=False),
+                    now,
+                ),
+            )
+            connection.execute(
+                "UPDATE director_runs SET last_event_sequence = ? WHERE id = ?",
+                (sequence, run_id),
+            )
+        return sequence
+
+    def list_after(
+        self, run_id: str, *, after_sequence: int = 0, limit: int = 500
+    ) -> tuple[dict, ...]:
+        with self.database.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM director_events
+                WHERE run_id = ? AND sequence > ?
+                ORDER BY sequence
+                LIMIT ?
+                """,
+                (run_id, after_sequence, limit),
+            ).fetchall()
+        return tuple(
+            {
+                "run_id": row["run_id"],
+                "sequence": row["sequence"],
+                "event_type": row["event_type"],
+                "chapter_id": row["chapter_id"],
+                "chapter_number": row["chapter_number"],
+                "payload": json.loads(row["payload_json"]),
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        )
+
+    def latest_sequence(self, run_id: str) -> int:
+        with self.database.connect() as connection:
+            row = connection.execute(
+                "SELECT MAX(sequence) FROM director_events WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+        return int(row[0]) if row and row[0] is not None else 0
+
+
+class DirectorPendingApprovalStore:
+    """One per-run pending manual-approval record.
+
+    A run parks here (status ``awaiting_approval``) after a manual step
+    selected an eligible candidate; the author's accept/reject on that exact
+    candidate releases the run (delete → hook continues the run).
+    """
+
+    def __init__(self, database: "Database") -> None:
+        self.database = database
+
+    def create(
+        self,
+        *,
+        run_id: str,
+        candidate_id: str,
+        chapter_id: str,
+        chapter_number: int,
+    ) -> None:
+        with self.database.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO director_run_pending_approvals
+                    (run_id, candidate_id, chapter_id, chapter_number, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (run_id, candidate_id, chapter_id, chapter_number, _now()),
+            )
+
+    def get(self, run_id: str) -> dict | None:
+        with self.database.connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM director_run_pending_approvals WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "run_id": row["run_id"],
+            "candidate_id": row["candidate_id"],
+            "chapter_id": row["chapter_id"],
+            "chapter_number": row["chapter_number"],
+            "created_at": row["created_at"],
+        }
+
+    def for_candidate(self, candidate_id: str) -> dict | None:
+        with self.database.connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM director_run_pending_approvals WHERE candidate_id = ?",
+                (candidate_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "run_id": row["run_id"],
+            "candidate_id": row["candidate_id"],
+            "chapter_id": row["chapter_id"],
+            "chapter_number": row["chapter_number"],
+            "created_at": row["created_at"],
+        }
+
+    def delete(self, run_id: str) -> None:
+        with self.database.transaction() as connection:
+            connection.execute(
+                "DELETE FROM director_run_pending_approvals WHERE run_id = ?",
+                (run_id,),
+            )

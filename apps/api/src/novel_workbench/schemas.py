@@ -36,7 +36,7 @@ class DirectorStepCreate(BaseModel):
     any provider call.
     """
 
-    mode: Literal["rules", "auto"] = "rules"
+    mode: Literal["rules", "auto", "manual"] = "rules"
     instruction: str = Field(min_length=1, max_length=4000)
     candidate_count: int = Field(default=2, ge=2, le=3)
     min_overall_score: float = Field(default=0.0, ge=0.0, le=1.0)
@@ -45,9 +45,9 @@ class DirectorStepCreate(BaseModel):
 
 
 class DirectorRunCreate(BaseModel):
+    mode: Literal["rules", "auto", "manual"] = "auto"
     chapter_count: int = Field(ge=1, le=5)
     instruction: str = Field(min_length=1, max_length=4000)
-    mode: Literal["rules", "auto"] = "auto"
     candidate_count: int = Field(default=2, ge=2, le=3)
     min_overall_score: float = Field(default=0.0, ge=0.0, le=1.0)
     max_provider_calls_per_chapter: int = Field(default=3, ge=1, le=3)

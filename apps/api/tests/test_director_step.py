@@ -535,7 +535,7 @@ def test_step_happy_path_with_real_evaluator_and_mode_passthrough(client):
         {"max_provider_calls": 0},
         {"max_provider_calls": 4},
         {"instruction": ""},
-        {"mode": "manual"},
+        {"mode": "fast"},
     ],
 )
 def test_step_schema_validation_422(client, payload):

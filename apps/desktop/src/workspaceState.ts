@@ -1,4 +1,5 @@
 import { pausedStepToCandidateBatch } from './director'
+import { mergeRunEvents } from './directorEvents'
 import type {
   AcceptResult,
   AppliedState,
@@ -8,6 +9,8 @@ import type {
   Candidate,
   CandidateBatch,
   Chapter,
+  DirectorRun,
+  DirectorRunEvent,
   DirectorStepResult,
   NarrativeState,
   NarrativeStateSnapshot,
@@ -54,6 +57,11 @@ export type WorkspaceState = {
   directorBusy: boolean
   /** Most recent director-step outcome for the current chapter (audit view). */
   directorResult: DirectorStepResult | null
+  /** The active director run observed through its event ledger (null while
+   *  the workspace has no live run). */
+  directorRun: DirectorRun | null
+  /** Events received so far for ``directorRun``, deduped by sequence. */
+  directorRunEvents: DirectorRunEvent[]
   error: string | null
 }
 
@@ -100,6 +108,10 @@ export type WorkspaceAction =
   | { type: 'directorStepCommitted'; chapterId: string; result: DirectorStepResult }
   | { type: 'directorStepPaused'; chapterId: string; result: DirectorStepResult }
   | { type: 'directorStepFailed'; chapterId: string; message: string }
+  | { type: 'directorRunDiscovered'; run: DirectorRun }
+  | { type: 'directorRunUpdated'; run: DirectorRun }
+  | { type: 'directorRunEventReceived'; event: DirectorRunEvent }
+  | { type: 'directorRunCleared' }
   | { type: 'failed'; message: string }
   | { type: 'errorCleared' }
 
@@ -130,6 +142,8 @@ export const initialWorkspaceState: WorkspaceState = {
   stateBusy: false,
   directorBusy: false,
   directorResult: null,
+  directorRun: null,
+  directorRunEvents: [],
   error: null,
 }
 
@@ -258,6 +272,8 @@ export function workspaceReducer(
         stateBusy: false,
         directorBusy: false,
         directorResult: null,
+        directorRun: null,
+        directorRunEvents: [],
         error: null,
       }
     }
@@ -755,6 +771,25 @@ export function workspaceReducer(
       }
       return { ...state, directorBusy: false, error: action.message }
     }
+    case 'directorRunDiscovered':
+    case 'directorRunUpdated': {
+      // Run-level data is only meaningful for the project the workspace is
+      // viewing; events from another project are ignored.
+      if (action.run.project_id !== state.activeProject?.id) return state
+      return { ...state, directorRun: action.run, error: null }
+    }
+    case 'directorRunEventReceived': {
+      const run = state.directorRun
+      // Events from a stale run (different id or different project) never
+      // paint onto the current view.
+      if (!run || action.event.run_id !== run.id) return state
+      return {
+        ...state,
+        directorRunEvents: mergeRunEvents(state.directorRunEvents, [action.event]),
+      }
+    }
+    case 'directorRunCleared':
+      return { ...state, directorRun: null, directorRunEvents: [] }
     case 'failed':
       return {
         ...state,

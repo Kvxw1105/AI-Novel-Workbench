@@ -407,8 +407,32 @@ class CreationService:
         )
         yield {"event": "done", "candidate": asdict(candidate)}
 
+    def _generate_batch_item(
+        self,
+        chapter: Chapter,
+        instruction: str,
+        index: int,
+        on_token: collections.abc.Callable[[int, str], None] | None,
+    ) -> str:
+        """One candidate's continuation: streamed (with live fragments) when
+        the caller wants tokens, else the one-shot request. Both paths
+        produce identical output for the same adapter."""
+        stream_generate = getattr(self.model_adapter, "stream_generate", None)
+        if on_token is None or stream_generate is None:
+            return self.model_adapter.generate(chapter=chapter, instruction=instruction)
+        fragments: list[str] = []
+        for fragment in stream_generate(chapter=chapter, instruction=instruction):
+            fragments.append(fragment)
+            on_token(index, fragment)
+        return "".join(fragments)
+
     def generate_candidates_batch(
-        self, chapter_id: str, instruction: str, count: int
+        self,
+        chapter_id: str,
+        instruction: str,
+        count: int,
+        *,
+        on_token: collections.abc.Callable[[int, str], None] | None = None,
     ) -> BatchGenerationResult:
         """Generate ``count`` alternative candidates with mechanical scores.
 
@@ -428,6 +452,10 @@ class CreationService:
         - Evaluation runs per candidate but never fails the batch: any
           evaluator exception is recorded as a warning and the candidate keeps
           ``metrics = None``.
+        - When ``on_token`` is given the adapter's ``stream_generate`` is used
+          so the caller receives live fragments: ``on_token(index, text)`` for
+          candidate ``index``. The assembled continuation is byte-identical
+          to the one-shot path, so batch identity and content never drift.
         """
         chapter = self.repository.get_chapter(chapter_id)
         instruction = self._resolve_instruction(chapter, instruction)
@@ -446,8 +474,8 @@ class CreationService:
         warnings: list[str] = []
         for index in range(count):
             try:
-                continuation = self.model_adapter.generate(
-                    chapter=chapter, instruction=instruction
+                continuation = self._generate_batch_item(
+                    chapter, instruction, index, on_token
                 )
             except adapters.ModelConfigurationError as error:
                 if index == 0:

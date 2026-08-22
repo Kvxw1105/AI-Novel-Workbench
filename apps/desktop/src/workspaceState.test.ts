@@ -2422,3 +2422,121 @@ describe('streaming candidate generation', () => {
     expect(failed.error).toBe('模型生成中断')
   })
 })
+
+describe('director run observation through events', () => {
+  const runPayload = {
+    id: 'run-1',
+    project_id: 'project-1',
+    status: 'running' as const,
+    requested_chapters: 2,
+    completed_chapters: 0,
+    next_chapter_number: 1,
+    instruction: '推进',
+    mode: 'auto' as const,
+    candidate_count: 2,
+    min_overall_score: 0.7,
+    max_provider_calls_per_chapter: 2,
+    reject_on_warn: true,
+    stop_reason: null,
+    stop_request: null as 'pause' | 'cancel' | null,
+    last_event_sequence: 0,
+    pending_approval: null,
+    created_at: '2026-08-22T00:00:00Z',
+    updated_at: '2026-08-22T00:00:00Z',
+    steps: [],
+  }
+  const openProject = (): WorkspaceState => workspaceReducer(initialWorkspaceState, {
+    type: 'projectSelected',
+    project,
+  })
+
+  it('discovers the active run and accepts snapshot updates', () => {
+    const discovered = workspaceReducer(openProject(), {
+      type: 'directorRunDiscovered',
+      run: runPayload,
+    })
+    expect(discovered.directorRun?.id).toBe('run-1')
+
+    const updated = workspaceReducer(discovered, {
+      type: 'directorRunUpdated',
+      run: { ...runPayload, status: 'paused', stop_reason: 'user_paused' },
+    })
+    expect(updated.directorRun?.status).toBe('paused')
+    expect(updated.error).toBeNull()
+  })
+
+  it('accumulates events in sequence, deduping replayed ones', () => {
+    const discovered = workspaceReducer(openProject(), {
+      type: 'directorRunDiscovered',
+      run: runPayload,
+    })
+    const first = workspaceReducer(discovered, {
+      type: 'directorRunEventReceived',
+      event: {
+        run_id: 'run-1', sequence: 1, event_type: 'run_started',
+        chapter_id: null, chapter_number: null, payload: {}, created_at: 'x',
+      },
+    })
+    // A replayed overlap (same sequence) plus a newer one.
+    const second = workspaceReducer(first, {
+      type: 'directorRunEventReceived',
+      event: {
+        run_id: 'run-1', sequence: 2, event_type: 'token',
+        chapter_id: null, chapter_number: null, payload: { text: '雾' }, created_at: 'x',
+      },
+    })
+    const third = workspaceReducer(second, {
+      type: 'directorRunEventReceived',
+      event: {
+        run_id: 'run-1', sequence: 2, event_type: 'token',
+        chapter_id: null, chapter_number: null, payload: { text: '雾' }, created_at: 'x',
+      },
+    })
+
+    expect(third.directorRunEvents.map(item => item.sequence)).toEqual([1, 2])
+    expect(third.directorRunEvents[1].payload.text).toBe('雾')
+  })
+
+  it('ignores events from a foreign run', () => {
+    const discovered = workspaceReducer(openProject(), {
+      type: 'directorRunDiscovered',
+      run: runPayload,
+    })
+    const foreign = workspaceReducer(discovered, {
+      type: 'directorRunEventReceived',
+      event: {
+        run_id: 'other-run', sequence: 99, event_type: 'committed',
+        chapter_id: null, chapter_number: null, payload: {}, created_at: 'x',
+      },
+    })
+    expect(foreign.directorRunEvents).toEqual([])
+  })
+
+  it('clears the run when leaving the workspace', () => {
+    const discovered = workspaceReducer(openProject(), {
+      type: 'directorRunDiscovered',
+      run: runPayload,
+    })
+    const cleared = workspaceReducer(discovered, { type: 'directorRunCleared' })
+    expect(cleared.directorRun).toBeNull()
+    expect(cleared.directorRunEvents).toEqual([])
+  })
+
+  it('resets the run when selecting another project', () => {
+    const discovered = workspaceReducer(openProject(), {
+      type: 'directorRunDiscovered',
+      run: runPayload,
+    })
+    const otherProject: Project = {
+      ...project,
+      id: 'project-2',
+      title: '另一本',
+    }
+    const switched = workspaceReducer(discovered, {
+      type: 'projectSelected',
+      project: otherProject,
+    })
+    expect(switched.directorRun).toBeNull()
+    expect(switched.directorRunEvents).toEqual([])
+  })
+})

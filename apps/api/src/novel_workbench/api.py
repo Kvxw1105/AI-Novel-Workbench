@@ -2,17 +2,20 @@ from __future__ import annotations
 
 import json
 import os
+import time
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, AsyncIterator
 
-from fastapi import FastAPI, HTTPException, Request, Response, status
+from fastapi import FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import adapters
 from .backup import BackupService
 from .backup_api import create_backup_router
+from .director_driver import DirectorDriver
 from .director_run_service import DirectorRunService, DirectorRunStateError
 from .director_service import (
     DirectorBudgetExceededError,
@@ -204,7 +207,11 @@ def _director_step_payload(
     }
 
 
-def create_app(database_path: str | Path | None = None) -> FastAPI:
+def create_app(
+    database_path: str | Path | None = None,
+    *,
+    enable_director_driver: bool = False,
+) -> FastAPI:
     resolved_path = Path(
         database_path
         or os.environ.get("NOVEL_WORKBENCH_DB", "data/workbench.db")
@@ -218,13 +225,35 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
         creation_service=service, state_service=state_service
     )
     director_run_service = DirectorRunService(repository, director_service)
-    app = FastAPI(title="AI Novel Workbench Local API", version="0.1.0")
+    director_driver = DirectorDriver(
+        repository=repository,
+        creation_service=service,
+        state_service=state_service,
+        run_service=director_run_service,
+        director_service=director_service,
+    )
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        """Arm the in-process driver (and recover runs left running by a
+        previous process) when the application explicitly enabled it. The
+        legacy advance endpoint stays untouched for non-driver callers."""
+        if enable_director_driver:
+            director_driver.start()
+        yield
+
+    app = FastAPI(
+        title="AI Novel Workbench Local API",
+        version="0.1.0",
+        lifespan=_lifespan,
+    )
     app.state.repository = repository
     app.state.creation_service = service
     app.state.blueprint_service = blueprint_service
     app.state.state_service = state_service
     app.state.director_service = director_service
     app.state.director_run_service = director_run_service
+    app.state.director_driver = director_driver
+    director_run_service.set_driver_active(director_driver.is_active)
     backup_service = BackupService(repository.database)
     app.include_router(create_ops_router(resolved_path, model_adapter))
     app.include_router(create_backup_router(backup_service))
@@ -320,7 +349,7 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
         project_id: str, payload: DirectorRunCreate
     ) -> dict[str, Any]:
         try:
-            return director_run_service.create_run(
+            run = director_run_service.create_run(
                 project_id=project_id,
                 chapter_count=payload.chapter_count,
                 instruction=payload.instruction.strip(),
@@ -332,6 +361,12 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
             )
         except RepositoryNotFoundError:
             raise _not_found("project", project_id) from None
+        # The backend drives the run from here on; the client only observes.
+        # Spawning runs only when the driver is enabled keeps the legacy
+        # step-per-call flow (advance) unclaimed on the same run.
+        if enable_director_driver:
+            director_driver.spawn(run["id"])
+        return run
 
     @app.get("/api/projects/{project_id}/director-runs/active")
     def get_active_director_run(project_id: str) -> dict[str, Any]:
@@ -355,6 +390,55 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
         except RepositoryNotFoundError:
             raise _not_found("director_run", run_id) from None
 
+    _TERMINAL_RUN_STATUSES = frozenset({"completed", "cancelled", "failed"})
+
+    @app.get("/api/director-runs/{run_id}/events")
+    def director_run_events(
+        run_id: str,
+        after: int = Query(default=0, ge=0),
+        tail: bool = Query(default=True),
+    ) -> StreamingResponse:
+        """Cursor-based run event stream (SSE).
+
+        The client passes ``after`` = its last seen sequence; the stream first
+        replays every persisted event with ``sequence > after`` (catch-up
+        after a disconnect or refresh), then — unless ``tail=false`` — keeps
+        live-tailing the ledger until the client disconnects. Sequences are
+        per-run and monotonic, so replay and tail can never duplicate or skip
+        an event. Terminal runs flush their full ledger and then end the
+        stream either way; ``tail=false`` returns exactly the replay window
+        (a plain ledger query) and ends immediately.
+        """
+        try:
+            director_run_service.get_run(run_id)
+        except RepositoryNotFoundError:
+            raise _not_found("director_run", run_id) from None
+
+        def event_stream() -> Any:
+            last = max(after, 0)
+            while True:
+                events = director_run_service.events.list_after(
+                    run_id, after_sequence=last, limit=500
+                )
+                for event in events:
+                    yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+                    last = event["sequence"]
+                if not tail:
+                    return
+                run = director_run_service.get_run(run_id)
+                if run["status"] in _TERMINAL_RUN_STATUSES and not events:
+                    break
+                time.sleep(0.25)
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
     def _run_state_conflict(error: DirectorRunStateError) -> HTTPException:
         return HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -364,6 +448,30 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
                 "status": error.status,
             },
         )
+
+    def _maybe_continue_manual_run(
+        candidate_id: str,
+        *,
+        accepted: bool,
+        accept_result: Any = None,
+    ) -> None:
+        """After the author decided on a candidate, release any manual run
+        parked on it and re-arm the backend driver.
+
+        Acceptance: the candidate was committed (single atomic accept), the
+        run ledger gains committed/state_updated and continues to the next
+        chapter or completes. Rejection: the run regenerates the same chapter.
+        Candidates that do not belong to a run are ignored.
+        """
+        run = director_run_service.on_candidate_decision(
+            candidate_id, accepted=accepted, accept_result=accept_result
+        )
+        if (
+            run is not None
+            and run["status"] == "running"
+            and enable_director_driver
+        ):
+            director_driver.spawn(run["id"])
 
     @app.post("/api/director-runs/{run_id}/advance")
     def advance_director_run(run_id: str) -> dict[str, Any]:
@@ -417,11 +525,15 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
     @app.post("/api/director-runs/{run_id}/resume")
     def resume_director_run(run_id: str) -> dict[str, Any]:
         try:
-            return director_run_service.resume(run_id)
+            run = director_run_service.resume(run_id)
         except RepositoryNotFoundError:
             raise _not_found("director_run", run_id) from None
         except DirectorRunStateError as error:
             raise _run_state_conflict(error) from error
+        # Re-arm the backend driver for the resumed run.
+        if enable_director_driver:
+            director_driver.spawn(run_id)
+        return run
 
     @app.post("/api/director-runs/{run_id}/cancel")
     def cancel_director_run(run_id: str) -> dict[str, Any]:
@@ -541,6 +653,7 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
                     "chapter_revision": error.chapter_revision,
                 },
             ) from error
+        _maybe_continue_manual_run(candidate_id, accepted=True, accept_result=result)
         return asdict(result)
 
     @app.post("/api/chapters/{chapter_id}/candidates/batch")
@@ -707,6 +820,7 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
                     "status": error.status,
                 },
             ) from error
+        _maybe_continue_manual_run(candidate_id, accepted=False)
         return asdict(candidate)
 
     @app.post(
@@ -855,4 +969,4 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
     return app
 
 
-app = create_app()
+app = create_app(enable_director_driver=True)

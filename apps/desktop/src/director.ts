@@ -52,11 +52,12 @@ export function directorRunRequest(
   chapterCount: number,
   candidateCount: 2 | 3,
   policy: DirectorPolicy,
+  mode: DirectorMode = 'auto',
 ): DirectorRunRequest {
   return {
     chapter_count: chapterCount,
     instruction,
-    mode: 'auto',
+    mode,
     candidate_count: candidateCount,
     min_overall_score: policy.min_overall_score,
     max_provider_calls_per_chapter: candidateCount,

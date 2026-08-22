@@ -983,3 +983,86 @@ describe('streaming candidate generation', () => {
     await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
   })
 })
+
+describe('director run event subscription', () => {
+  const sseHeaders = { 'Content-Type': 'text/event-stream' }
+  const eventPayload = (sequence: number, eventType: string) => ({
+    run_id: 'run-1',
+    sequence,
+    event_type: eventType,
+    chapter_id: null,
+    chapter_number: null,
+    payload: {},
+    created_at: '2026-08-22T00:00:00Z',
+  })
+
+  it('replays events after the cursor and forwards them in order', async () => {
+    const sse = [
+      `data: ${JSON.stringify(eventPayload(3, 'committed'))}\n\n`,
+      `data: ${JSON.stringify(eventPayload(4, 'state_updated'))}\n\n`,
+    ].join('')
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(sse, { status: 200, headers: sseHeaders }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+    const received: Array<{ sequence: number; event_type: string }> = []
+
+    await client.directorRunEvents('run-1', 2, event => {
+      received.push({ sequence: event.sequence, event_type: event.event_type })
+    })
+
+    expect(received).toEqual([
+      { sequence: 3, event_type: 'committed' },
+      { sequence: 4, event_type: 'state_updated' },
+    ])
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://127.0.0.1:8765/api/director-runs/run-1/events?after=2',
+      expect.objectContaining({ method: 'GET' }),
+    )
+  })
+
+  it('resolves quiet when the stream ends without events', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response('', { status: 200, headers: sseHeaders }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+    const received: unknown[] = []
+
+    await client.directorRunEvents('run-1', 40, event => { received.push(event) })
+
+    expect(received).toEqual([])
+  })
+
+  it('rejects a missing run as an ApiError before reading', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ detail: { code: 'not_found' } }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    await expect(
+      client.directorRunEvents('missing', 0, () => {}),
+    ).rejects.toMatchObject({ status: 404 })
+  })
+
+  it('aborts the read when the signal fires', async () => {
+    const fetcher = vi.fn().mockImplementation((_input: string, init?: RequestInit) =>
+      Promise.resolve(new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('data: {"run_id":"run-1","sequence":1,"event_type":"token","chapter_id":null,"chapter_number":null,"payload":{},"created_at":"x"}\n\n'))
+          init?.signal?.addEventListener('abort', () =>
+            controller.error(new DOMException('aborted', 'AbortError')))
+        },
+      }), { status: 200, headers: sseHeaders })),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+    const abort = new AbortController()
+
+    const pending = client.directorRunEvents('run-1', 0, () => {}, abort.signal)
+    abort.abort()
+
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+  })
+})

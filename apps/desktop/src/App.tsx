@@ -8,7 +8,7 @@ import {
 
 import { ApiError, apiClient } from './api/client'
 import type {
-  AppliedState, Blueprint, CandidateBatch, Chapter, DirectorMode, DirectorRun, DirectorStepResult, Project, ProjectCreate, Readiness, StateCandidate,
+  AppliedState, Blueprint, CandidateBatch, Chapter, DirectorRun, DirectorRunEvent, DirectorStepResult, Project, ProjectCreate, Readiness, StateCandidate,
 } from './api/types'
 import {
   createNextChapterFlow,
@@ -17,11 +17,18 @@ import {
   workspaceReducer,
 } from './workspaceState'
 import {
+  isRunLive,
+  isRunTerminal,
+  needsRunSnapshot,
+  resumeCursor,
+  runPhaseLabel,
+  reasonLabel,
+} from './directorEvents'
+import {
   DIRECTOR_THRESHOLDS,
   defaultDirectorPolicy,
   directorReasonLabel,
   directorRunRequest,
-  directorStepRequest,
   expectedProviderCalls,
   rejectionCodeLabel,
 } from './director'
@@ -74,9 +81,6 @@ function App() {
   const [state, dispatch] = useReducer(workspaceReducer, initialWorkspaceState)
   const [batchCount, setBatchCount] = useState<2 | 3>(2)
   const [runChapterCount, setRunChapterCount] = useState<1 | 2 | 3 | 4 | 5>(3)
-  const [directorRun, setDirectorRun] = useState<DirectorRun | null>(null)
-  const [directorRunBusy, setDirectorRunBusy] = useState(false)
-  const runControlRef = useRef<'pause' | 'cancel' | null>(null)
   // Monotonic epoch handed to the reducer so a late response of an older
   // batch generation can never overwrite a newer one.
   const batchEpochRef = useRef(0)
@@ -152,7 +156,7 @@ function App() {
       setStateOpen(false)
       setView('workspace')
       if (activeRun?.run) {
-        void restoreDirectorRun(activeRun.run)
+        void attachToRun(activeRun.run)
       }
     } catch (error) {
       dispatch({ type: 'failed', message: messageFromError(error) })
@@ -179,44 +183,15 @@ function App() {
     if (mode !== 'manual') setDirectorPolicy(defaultDirectorPolicy(mode))
   }
 
-  const runDirectorStep = async () => {
-    // One step at a time: never fire a second request while one is in flight.
-    if (state.directorBusy) return
-    let currentChapter = chapter
-    if (!currentChapter) return
-    // Any mode first persists the dirty draft so the step runs against the
-    // revision the author is actually looking at.
-    if (state.dirty) {
-      currentChapter = await saveDraft()
-      if (!currentChapter) return
+  // Leaving the workspace drops the run subscription; re-entering re-attaches
+  // through openProject's discovery.
+  useEffect(() => {
+    if (view !== 'workspace') {
+      runEventsAbortRef.current?.abort()
+      runEventsAbortRef.current = null
+      dispatch({ type: 'directorRunCleared' })
     }
-    const mode: DirectorMode = commitMode === 'auto' ? 'auto' : 'rules'
-    const payload = directorStepRequest(
-      mode,
-      '推进未知威胁，并保持当前视角与克制悬疑语气',
-      batchCount,
-      directorPolicy,
-    )
-    dispatch({ type: 'directorStepStarted', chapterId: currentChapter.id })
-    try {
-      const result = await apiClient.runDirectorStep(currentChapter.id, payload)
-      if (result.status === 'committed') {
-        dispatch({ type: 'directorStepCommitted', chapterId: currentChapter.id, result })
-        playTile()
-      } else {
-        // Paused: the evidence batch is re-surfaced as reviewable candidates.
-        dispatch({ type: 'directorStepPaused', chapterId: currentChapter.id, result })
-      }
-    } catch (error) {
-      // Chapter-scoped failure: a late error for a step the user has since
-      // left must not paint the message onto the current chapter.
-      dispatch({
-        type: 'directorStepFailed',
-        chapterId: currentChapter.id,
-        message: messageFromError(error),
-      })
-    }
-  }
+  }, [view])
 
   const saveDraft = useCallback(async (): Promise<Chapter | null> => {
     const currentChapter = state.activeProject?.chapters.find(
@@ -245,49 +220,78 @@ function App() {
     return () => window.clearTimeout(timer)
   }, [chapter, saveDraft, state.dirty, state.draftText])
 
-  const driveDirectorRun = async (started: DirectorRun) => {
-    let current = started
-    setDirectorRunBusy(true)
-    try {
-      while (current.status === 'running') {
-        const advanced = await apiClient.advanceDirectorRun(current.id)
-        current = advanced.run
-        setDirectorRun(current)
-        const refreshed = await apiClient.getProject(current.project_id)
-        dispatch({
-          type: 'projectRefreshed',
-          project: refreshed,
-          chapterId: advanced.step.chapter_id,
-        })
-        dispatch({
-          type: advanced.step.status === 'committed'
-            ? 'directorStepCommitted'
-            : 'directorStepPaused',
-          chapterId: advanced.step.chapter_id,
-          result: advanced.step,
-        })
-        if (advanced.step.status === 'committed') playTile()
+  // --- Driver-run observation: the backend drives; we subscribe & control ---
+  const runEventsAbortRef = useRef<AbortController | null>(null)
+  const runCursorRef = useRef(0)
 
-        const control = runControlRef.current
-        runControlRef.current = null
-        if (current.status === 'running' && control === 'pause') {
-          current = await apiClient.pauseDirectorRun(current.id)
-          setDirectorRun(current)
-        } else if (current.status === 'running' && control === 'cancel') {
-          current = await apiClient.cancelDirectorRun(current.id)
-          setDirectorRun(current)
-        }
+  /** Long-lived SSE subscription to a run's event ledger. Replays missed
+   *  events from our cursor after any disconnect (server is cursor-based, so
+   *  nothing is duplicated or lost), refreshes the run snapshot on
+   *  state-carrying events, and stops only when the run is terminal or the
+   *  subscription is replaced/aborted. */
+  const subscribeDirectorRun = async (runId: string) => {
+    runEventsAbortRef.current?.abort()
+    const abort = new AbortController()
+    runEventsAbortRef.current = abort
+    while (!abort.signal.aborted) {
+      try {
+        await apiClient.directorRunEvents(
+          runId,
+          runCursorRef.current,
+          event => {
+            runCursorRef.current = Math.max(runCursorRef.current, event.sequence)
+            dispatch({ type: 'directorRunEventReceived', event })
+            if (needsRunSnapshot(event.event_type)) {
+              void apiClient.getDirectorRun(runId).then(run => {
+                dispatch({ type: 'directorRunUpdated', run })
+              }).catch(() => undefined)
+            }
+            if (event.event_type === 'committed' || event.event_type === 'state_updated') {
+              // New chapters can be created server-side; keep the project fresh.
+              if (state.activeProject) {
+                void apiClient.getProject(state.activeProject.id).then(project => {
+                  dispatch({
+                    type: 'projectRefreshed',
+                    project,
+                    chapterId: event.chapter_id ?? state.activeChapterId ?? '',
+                  })
+                }).catch(() => undefined)
+              }
+            }
+          },
+          abort.signal,
+        )
+        // Stream ended server-side: refresh once and stop if the run is done.
+        const fresh = await apiClient.getDirectorRun(runId).catch(() => null)
+        if (!fresh) break
+        dispatch({ type: 'directorRunUpdated', run: fresh })
+        if (isRunTerminal(fresh.status)) break
+        await new Promise(resolve => window.setTimeout(resolve, 400))
+      } catch (error) {
+        if (error instanceof DOMException && error.name === 'AbortError') return
+        // Transient failure (e.g. the API itself restarted): retry from the
+        // cursor — the server replays only what we missed.
+        await new Promise(resolve => window.setTimeout(resolve, 800))
       }
-    } catch (error) {
-      dispatch({ type: 'failed', message: messageFromError(error) })
-      setDirectorRun(await apiClient.getDirectorRun(current.id).catch(() => current))
-    } finally {
-      setDirectorRunBusy(false)
     }
   }
 
+  /** Re-attach after a page refresh or API restart: re-arm crash-stranded
+   *  runs (advancing) and subscribe to the ledger from the persisted cursor. */
+  const attachToRun = async (run: DirectorRun) => {
+    dispatch({ type: 'directorRunDiscovered', run })
+    runCursorRef.current = resumeCursor(run, [])
+    if (run.status === 'advancing') {
+      const resumed = await apiClient.resumeDirectorRun(run.id).catch(() => null)
+      if (resumed) dispatch({ type: 'directorRunUpdated', run: resumed })
+    }
+    void subscribeDirectorRun(run.id)
+  }
+
   const startDirectorRun = async () => {
-    if (!state.activeProject || directorRunBusy) return
+    if (!state.activeProject) return
+    const existing = state.directorRun
+    if (existing && isRunLive(existing)) return
     if (state.dirty && !await saveDraft()) return
     dispatch({ type: 'errorCleared' })
     try {
@@ -298,69 +302,79 @@ function App() {
           runChapterCount,
           batchCount,
           directorPolicy,
+          commitMode,
         ),
       )
-      setDirectorRun(run)
-      await driveDirectorRun(run)
+      dispatch({ type: 'directorRunDiscovered', run })
+      runCursorRef.current = resumeCursor(run, [])
+      void subscribeDirectorRun(run.id)
+      playTile()
     } catch (error) {
       dispatch({ type: 'failed', message: messageFromError(error) })
-      setDirectorRunBusy(false)
     }
   }
 
   const pauseDirectorRun = async () => {
-    if (!directorRun) return
-    if (directorRunBusy) {
-      runControlRef.current = 'pause'
-      return
-    }
-    if (directorRun.status === 'running') {
-      setDirectorRun(await apiClient.pauseDirectorRun(directorRun.id))
-    }
-  }
-
-  const cancelDirectorRun = async () => {
-    if (!directorRun) return
-    if (directorRunBusy) {
-      runControlRef.current = 'cancel'
-      return
-    }
-    if (directorRun.status === 'running' || directorRun.status === 'paused') {
-      setDirectorRun(await apiClient.cancelDirectorRun(directorRun.id))
-    }
-  }
-
-  const resumeDirectorRun = async () => {
-    if (!directorRun || directorRunBusy) return
-    // Both explicit pauses and runs stranded in 'advancing' (process died
-    // mid-step) can be re-armed and driven again.
-    if (directorRun.status !== 'paused' && directorRun.status !== 'advancing') return
+    const run = state.directorRun
+    if (!run || run.status !== 'running') return
     try {
-      const resumed = await apiClient.resumeDirectorRun(directorRun.id)
-      setDirectorRun(resumed)
-      await driveDirectorRun(resumed)
+      const updated = await apiClient.pauseDirectorRun(run.id)
+      dispatch({ type: 'directorRunUpdated', run: updated })
     } catch (error) {
       dispatch({ type: 'failed', message: messageFromError(error) })
     }
   }
 
-  /** Recovery path after a page refresh or API restart: re-attach to a run
-   *  that is still live. Running runs are driven again immediately (the
-   *  auto-writing loop continues); advancing runs are resumed first (their
-   *  driver died mid-step); paused runs are surfaced so the author can
-   *  resume them explicitly. */
-  const restoreDirectorRun = async (run: DirectorRun) => {
-    setDirectorRun(run)
-    if (run.status === 'running') {
-      await driveDirectorRun(run)
-    } else if (run.status === 'advancing') {
-      const resumed = await apiClient.resumeDirectorRun(run.id).catch(() => null)
-      if (resumed) {
-        setDirectorRun(resumed)
-        await driveDirectorRun(resumed)
+  const cancelDirectorRun = async () => {
+    const run = state.directorRun
+    if (!run) return
+    if (run.status !== 'running' && run.status !== 'paused') return
+    try {
+      const updated = await apiClient.cancelDirectorRun(run.id)
+      dispatch({ type: 'directorRunUpdated', run: updated })
+    } catch (error) {
+      dispatch({ type: 'failed', message: messageFromError(error) })
+    }
+  }
+
+  const resumeDirectorRun = async () => {
+    const run = state.directorRun
+    if (!run || run.status !== 'paused') return
+    try {
+      const resumed = await apiClient.resumeDirectorRun(run.id)
+      dispatch({ type: 'directorRunUpdated', run: resumed })
+      runCursorRef.current = resumeCursor(resumed, state.directorRunEvents)
+      void subscribeDirectorRun(resumed.id)
+    } catch (error) {
+      dispatch({ type: 'failed', message: messageFromError(error) })
+    }
+  }
+
+  const acceptAwaitingCandidate = async () => {
+    const pending = state.directorRun?.pending_approval
+    if (!pending || state.dirty) return
+    dispatch({ type: 'candidateAcceptanceStarted' })
+    try {
+      const result = await apiClient.acceptCandidate(pending.candidate_id)
+      dispatch({ type: 'candidateAccepted', result })
+      playTile()
+    } catch (error) {
+      dispatch({ type: 'failed', message: messageFromError(error) })
+    }
+  }
+
+  const rejectAwaitingCandidate = async () => {
+    const pending = state.directorRun?.pending_approval
+    if (!pending) return
+    try {
+      await apiClient.rejectCandidate(pending.candidate_id)
+    } catch (error) {
+      // Already consumed server-side (404/409) is fine; only real failures
+      // should surface.
+      if (!(error instanceof ApiError && (error.status === 404 || error.status === 409))) {
+        dispatch({ type: 'failed', message: messageFromError(error) })
       }
     }
-    // paused → the director panel shows 继续运行.
   }
 
   const generateCandidatesBatch = async () => {
@@ -533,15 +547,18 @@ function App() {
         directorResult={state.directorResult}
         directorPolicy={directorPolicy}
         setDirectorPolicy={setDirectorPolicy}
-        onDirectorRun={() => void runDirectorStep()}
-        directorRun={directorRun}
-        directorRunBusy={directorRunBusy}
-        runChapterCount={runChapterCount}
-        setRunChapterCount={setRunChapterCount}
+        directorRun={state.directorRun}
+        directorRunEvents={state.directorRunEvents}
+        directorRunPhase={runPhaseLabel(state.directorRun)}
+        directorRunActive={Boolean(state.directorRun && isRunLive(state.directorRun))}
         onDirectorRunStart={() => void startDirectorRun()}
         onDirectorRunPause={() => void pauseDirectorRun()}
         onDirectorRunResume={() => void resumeDirectorRun()}
         onDirectorRunCancel={() => void cancelDirectorRun()}
+        onAcceptAwaitingCandidate={() => void acceptAwaitingCandidate()}
+        onRejectAwaitingCandidate={() => void rejectAwaitingCandidate()}
+        runChapterCount={runChapterCount}
+        setRunChapterCount={setRunChapterCount}
         saving={state.saving}
         dirty={state.dirty}
         generating={state.generating}
@@ -689,15 +706,18 @@ type WorkspaceProps = {
   directorResult: DirectorStepResult | null
   directorPolicy: DirectorPolicy
   setDirectorPolicy: (policy: DirectorPolicy) => void
-  onDirectorRun: () => void
   directorRun: DirectorRun | null
-  directorRunBusy: boolean
+  directorRunEvents: DirectorRunEvent[]
+  directorRunPhase: string
+  directorRunActive: boolean
   runChapterCount: 1 | 2 | 3 | 4 | 5
   setRunChapterCount: (value: 1 | 2 | 3 | 4 | 5) => void
   onDirectorRunStart: () => void
   onDirectorRunPause: () => void
   onDirectorRunResume: () => void
   onDirectorRunCancel: () => void
+  onAcceptAwaitingCandidate: () => void
+  onRejectAwaitingCandidate: () => void
   saving: boolean
   dirty: boolean
   generating: boolean
@@ -728,6 +748,38 @@ pendingStateCandidate: StateCandidate | null
 }
 
 
+/** Live streamed draft of the current run: token events appended in order,
+ *  prefixed by their candidate index. */
+function runLiveDraft(run: DirectorRun | null, events: DirectorRunEvent[]): string {
+  if (!run) return ''
+  const relevant = events.filter(event => event.event_type === 'token')
+  const texts = relevant
+    .map(event => String(event.payload?.text ?? ''))
+  return texts.join('')
+}
+
+
+/** The candidate payload of the run's pending approval (from candidate_ready
+ *  events) — the reviewable content for awaiting_approval. */
+function pendingApprovalCandidate(
+  run: DirectorRun | null,
+  events: DirectorRunEvent[],
+): { candidate_id: string; content: string } | null {
+  if (!run?.pending_approval) return null
+  const id = run.pending_approval.candidate_id
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    if (event.event_type === 'candidate_ready' && event.payload?.candidate_id === id) {
+      return {
+        candidate_id: id,
+        content: String(event.payload?.content ?? ''),
+      }
+    }
+  }
+  return null
+}
+
+
 function Workspace(props: WorkspaceProps) {
   const batch = props.candidateBatch
   const selectedCandidate = batch?.candidates.find(
@@ -736,6 +788,10 @@ function Workspace(props: WorkspaceProps) {
   const selectedAddition = selectedCandidate
     ? selectedCandidate.content.slice(props.chapter.canon_text.length).trim() || selectedCandidate.content
     : ''
+  const liveDraft = props.directorRunActive || props.directorRun?.status === 'awaiting_approval'
+    ? runLiveDraft(props.directorRun, props.directorRunEvents)
+    : ''
+  const awaiting = pendingApprovalCandidate(props.directorRun, props.directorRunEvents)
   const saveLabel = props.saving ? '保存中…' : props.dirty ? '等待保存' : `已保存 · r${props.chapter.revision}`
   const providerLabel = props.readiness
     ? `${props.readiness.model.provider}${props.readiness.status === 'ready' ? ' · 已就绪' : ' · 配置未就绪'}`
@@ -757,8 +813,8 @@ function Workspace(props: WorkspaceProps) {
           return <article key={candidate.id} className={`candidate-card ${selected ? 'selected' : ''}`} aria-label={`候选 ${candidate.index_in_batch + 1}/${batch.requested_count}`}><div className="candidate-card-head"><span>候选 {candidate.index_in_batch + 1}/{batch.requested_count}</span><small>基于 r{candidate.source_revision}</small></div>{metrics ? <div className="metrics-box"><small className="metrics-disclaimer">{metrics.disclaimer}</small><div className="metrics-chips">{metrics.dimensions.map(dimension => <span key={dimension.name} className={`metric-chip ${dimension.status}`}>{dimension.name} {dimension.score}（{metricStatusLabel[dimension.status]}）</span>)}</div><div className="issues-list"><b>主要问题</b>{metrics.issues.length > 0 ? metrics.issues.map(issue => <span key={issue}>· {issue}</span>) : <span>未发现明显机械问题</span>}</div></div> : <small className="metrics-disclaimer metrics-empty">无质量评价（评价器未运行）</small>}<p className="candidate-content">{addition}</p><div className="candidate-card-actions">{selected ? <button className="select-button selected" disabled aria-label={`候选 ${candidate.index_in_batch + 1} 已选择`}>已选择</button> : <button className="select-button" onClick={() => props.onSelectCandidate(candidate.id)} aria-label={`选择候选 ${candidate.index_in_batch + 1}`}>选择</button>}<button className="discard-button" onClick={() => props.onDiscardCandidate(candidate.id)} aria-label={`放弃候选 ${candidate.index_in_batch + 1}`}>放弃</button></div></article>
         })}</div><div className="candidate-actions"><button className="primary-button" disabled={!props.selectedCandidateId || props.accepting || props.dirty} onClick={props.onAccept}>{props.accepting ? <><LoaderCircle className="spin" size={15} />采纳中</> : <><GitCommitHorizontal size={15} />{props.dirty ? '等待正文保存' : '采纳所选为正文'}</>}</button></div><div className="batch-warnings"><span>已调用 {batch.calls_made} 次 · Provider: {batch.provider_name}</span>{batch.warnings.map(warning => <small key={warning}>· {warning}</small>)}</div></div> : <><div className="agent-section"><p>下一步建议</p><div className="suggestion"><span>01</span><div><b>推进未知威胁</b><small>让声音来源靠近，但暂不揭示实体。</small></div></div><div className="suggestion"><span>02</span><div><b>保持当前视角</b><small>候选继承现有正文与章节 revision。</small></div></div></div><div className="agent-section"><p>导演授权</p><div className="segmented">{([['manual','逐次审批'],['rules','规则审批'],['auto','连续自动']] as const).map(([id, label]) => <button key={id} className={props.commitMode === id ? 'active' : ''} onClick={() => props.setCommitMode(id)}>{label}</button>)}</div>{props.commitMode !== 'manual' && <div className="director-policy"><div className="policy-row"><span>合格阈值</span><div className="threshold-selector">{DIRECTOR_THRESHOLDS.map(threshold => <button key={threshold} className={props.directorPolicy.min_overall_score === threshold ? 'active' : ''} onClick={() => props.setDirectorPolicy({ ...props.directorPolicy, min_overall_score: threshold })}>{threshold.toFixed(2)}</button>)}</div></div><div className="policy-row"><span>警告也暂停</span><button className={`policy-switch ${props.directorPolicy.reject_on_warn ? 'on' : ''}`} role="switch" aria-checked={props.directorPolicy.reject_on_warn} onClick={() => props.setDirectorPolicy({ ...props.directorPolicy, reject_on_warn: !props.directorPolicy.reject_on_warn })}><i /></button></div><small className="cost-note">预计每章真实调用 Provider {expectedProviderCalls(props.batchCount)} 次 · 预算 = 候选数</small><small className="mode-help">{props.commitMode === 'auto' ? '连续自动：按章生成、评估、Commit 并应用叙事状态；每章结束后均可暂停或取消。' : '规则审批：合格自动 Commit 并应用叙事状态；不合格保留候选，转人工选择。'}</small></div>}</div></>}
 {props.directorResult && <div className={`director-result ${props.directorResult.status}`}><div className="director-result-head"><span className={`director-badge ${props.directorResult.status}`}>{props.directorResult.status === 'committed' ? <CircleCheck size={13} /> : <AlertCircle size={13} />}{directorReasonLabel[props.directorResult.reason.code] ?? (props.directorResult.status === 'committed' ? '已提交' : '已暂停')}</span><small>{props.directorResult.mode === 'rules' ? '规则审批' : '连续自动'} · {props.directorResult.calls_made} 次调用 · {props.directorResult.provider_name ?? '未知供应商'}</small></div><p className="director-reason"><b>{props.directorResult.reason.code}</b>{props.directorResult.reason.detail}</p><div className="evidence-list">{props.directorResult.candidate_evidence.map(evidence => <div key={evidence.candidate.id} className="evidence-row"><span className={evidence.eligible ? 'eligible' : ''}>{evidence.eligible ? '合格' : '暂停'} · 候选 {evidence.index_in_batch != null ? evidence.index_in_batch + 1 : '—'}</span><i>overall {evidence.overall_score != null ? evidence.overall_score.toFixed(2) : '—'}</i><small>{evidence.rejection_codes.length > 0 ? evidence.rejection_codes.map(code => rejectionCodeLabel[code] ?? code).join(' · ') : '可自动采纳'}</small></div>)}</div></div>}
-        {props.commitMode === 'auto' && <div className="bounded-run"><div className="bounded-run-head"><span>连续创作</span><small>{props.directorRun ? `${props.directorRun.completed_chapters}/${props.directorRun.requested_chapters} 章 · ${props.directorRun.status === 'advancing' ? '已恢复运行' : props.directorRun.status}` : '最多 5 章'}</small></div><div className="chapter-count-selector">{([1, 2, 3, 4, 5] as const).map(count => <button key={count} disabled={props.directorRunBusy} className={props.runChapterCount === count ? 'active' : ''} onClick={() => props.setRunChapterCount(count)}>{count}</button>)}</div>{props.directorRun && <div className="run-progress"><i style={{ width: `${props.directorRun.completed_chapters / props.directorRun.requested_chapters * 100}%` }} /><span>{props.directorRun.stop_reason ?? (props.directorRun.status === 'completed' ? '全部章节已提交' : props.directorRun.status === 'advancing' ? '上次运行中断，可继续驱动' : '章间可暂停或取消')}</span></div>}<div className="run-controls">{props.directorRun && (props.directorRun.status === 'paused' || props.directorRun.status === 'advancing') && <button onClick={props.onDirectorRunResume}>继续</button>}{props.directorRunBusy && <button onClick={props.onDirectorRunPause}>本章后暂停</button>}{props.directorRun && ['running', 'advancing', 'paused'].includes(props.directorRun.status) && <button onClick={props.onDirectorRunCancel}>取消</button>}</div></div>}
-        <div className="agent-run"><div className="count-selector" aria-label="选择生成候选数量">{([2, 3] as const).map(count => <button key={count} className={props.batchCount === count ? 'active' : ''} onClick={() => props.setBatchCount(count)}>{count} 个</button>)}</div><button className="primary-button" disabled={props.generating || props.directorBusy || props.directorRunBusy || Boolean(batch)} onClick={props.commitMode === 'manual' ? props.onGenerate : props.commitMode === 'rules' ? props.onDirectorRun : props.onDirectorRunStart}>{props.generating || props.directorBusy || props.directorRunBusy ? <><LoaderCircle className="spin" size={16} />{props.commitMode === 'manual' ? '生成中' : props.directorRunBusy && props.directorRun ? `连续创作 ${props.directorRun.completed_chapters + 1}/${props.directorRun.requested_chapters}` : '导演执行中'}</> : <><Play size={16} />{props.commitMode === 'manual' ? `生成 ${props.batchCount} 个续写候选` : props.commitMode === 'rules' ? `规则审批 · ${props.batchCount} 个候选` : `连续创作 ${props.runChapterCount} 章`}</>}</button><button className="secondary-button stream-button" disabled={props.streaming || props.generating || props.directorBusy || props.directorRunBusy} onClick={props.onStreamGenerate}>{props.streaming ? <><LoaderCircle className="spin" size={14} />续写中</> : <><WandSparkles size={14} />流式续写</>}</button><p className="cost-note">{batch ? `本次已调用 ${batch.provider_name} ${batch.calls_made} 次 · 无重试 · 具体费用按供应商计费` : props.commitMode === 'manual' ? `将真实调用 Provider ${props.batchCount} 次 · 无隐式重试 · 费用按配置计费` : props.commitMode === 'auto' ? `上限 ${props.runChapterCount * props.batchCount} 次调用 · 每章完成后可安全停止` : `预计真实调用 Provider ${props.batchCount} 次 · 合格即自动 Commit · 费用按配置计费`}</p><div className="model-badge"><i />{providerLabel}</div></div>
+        <div className="bounded-run"><div className="bounded-run-head"><span>连续创作</span><small>{props.directorRun ? `第 ${Math.min(props.directorRun.completed_chapters + 1, props.directorRun.requested_chapters)}/${props.directorRun.requested_chapters} 章 · ${props.directorRunPhase}` : props.commitMode === 'manual' ? '人工审阅 · 后端驱动 · 最多 5 章' : '后端驱动 · 最多 5 章'}</small></div><div className="chapter-count-selector">{([1, 2, 3, 4, 5] as const).map(count => <button key={count} disabled={props.directorRunActive} className={props.runChapterCount === count ? 'active' : ''} onClick={() => props.setRunChapterCount(count)}>{count}</button>)}</div>{props.directorRun && <div className="run-progress"><i style={{ width: `${props.directorRun.completed_chapters / props.directorRun.requested_chapters * 100}%` }} /><span>{props.directorRun.status === 'completed' ? '全部章节已提交' : props.directorRun.status === 'failed' ? '运行失败 · Canon 未被修改' : props.directorRun.status === 'paused' ? `已暂停 · ${reasonLabel(props.directorRun.stop_reason)}` : props.directorRun.stop_request ? '正在安全停止…' : '运行中 · 可在章间安全暂停'}</span></div>}{props.directorRun && liveDraft && <div className="run-live"><span className="stream-orb" /><b>本章实时草稿</b><p>{liveDraft}<span className="stream-caret" /></p></div>}{props.directorRun?.status === 'awaiting_approval' && awaiting && <div className="awaiting-card"><div className="awaiting-head"><span className="director-badge awaiting"><CircleCheck size={13} />候选待审</span><small>已通过质量门槛 · 采纳后才写入 Canon</small></div><p className="awaiting-content">{awaiting.content}</p><div className="candidate-actions"><button className="secondary-button" disabled={props.accepting} onClick={props.onRejectAwaitingCandidate}>放弃并重写</button><button className="primary-button" disabled={props.accepting || props.dirty} onClick={props.onAcceptAwaitingCandidate}>{props.accepting ? <><LoaderCircle className="spin" size={15} />采纳中</> : <><GitCommitHorizontal size={15} />{props.dirty ? '等待正文保存' : '采纳为正文'}</>}</button></div></div>}<div className="run-controls">{props.directorRun?.status === 'paused' && <button onClick={props.onDirectorRunResume}>继续运行</button>}{props.directorRunActive && <button disabled={Boolean(props.directorRun?.stop_request)} onClick={props.onDirectorRunPause}>{props.directorRun?.stop_request ? '停止中…' : '在章间暂停'}</button>}{(props.directorRunActive || props.directorRun?.status === 'paused') && <button onClick={props.onDirectorRunCancel}>取消运行</button>}</div></div>
+        <div className="agent-run"><div className="count-selector" aria-label="选择每章候选数量">{([2, 3] as const).map(count => <button key={count} disabled={props.directorRunActive} className={props.batchCount === count ? 'active' : ''} onClick={() => props.setBatchCount(count)}>{count} 个/章</button>)}</div><button className="primary-button" disabled={props.generating || props.directorBusy || props.directorRunActive || props.streaming || Boolean(batch)} onClick={props.onDirectorRunStart}>{props.directorRunActive ? <><LoaderCircle className="spin" size={16} />运行中 · 第 {Math.min(props.directorRun?.completed_chapters ?? 0 + 1, props.directorRun?.requested_chapters ?? 1)} 章</> : <><Play size={16} />{props.directorRun?.status === 'paused' ? '继续运行' : props.commitMode === 'manual' ? `连续创作 ${props.runChapterCount} 章 · 人工审阅` : props.commitMode === 'rules' ? `连续创作 ${props.runChapterCount} 章 · 规则审批` : `连续创作 ${props.runChapterCount} 章 · 自动提交`}</>}</button><button className="secondary-button stream-button" disabled={props.streaming || props.generating || props.directorBusy || props.directorRunActive} onClick={props.onStreamGenerate}>{props.streaming ? <><LoaderCircle className="spin" size={14} />续写中</> : <><WandSparkles size={14} />流式续写</>}</button><p className="cost-note">{props.directorRun ? `后端驱动：每章 ${props.directorRun.candidate_count} 次调用 · 质量门槛 ${props.directorRun.min_overall_score.toFixed(2)} · ${props.directorRun.mode === 'manual' ? '采纳前不写 Canon' : '合格即自动 Commit'}` : props.commitMode === 'manual' ? `每章 ${props.batchCount} 次调用 · 候选待你采纳后写入 Canon` : `每章 ${props.batchCount} 次调用 · 合格即自动 Commit · 不超过 ${props.runChapterCount} 章`}</p><div className="model-badge"><i />{providerLabel}</div></div>
       </aside>
     </div>
     <footer className="state-diff"><div><GitCommitHorizontal size={16} /><span><b>State Diff</b><small>{selectedCandidate ? `候选 ${selectedCandidate.index_in_batch + 1} 已选中 · 尚未进入 Canon` : batch ? '候选尚未进入 Canon' : props.lastState ? `revision ${props.lastState.chapter_revision} 已提交` : '等待第一次 Commit'}</small></span></div><div className="diff-items">{selectedCandidate ? <span><i className="plus">+</i>{selectedAddition.replace(/\s/g, '').length} 字待审内容</span> : batch ? <span><i>~</i>{batch.candidates.length} 个候选中</span> : props.lastState ? <><span><i className="plus">+</i>{props.lastState.state.word_count} 字 Canon</span><span><i>~</i>{props.lastState.state.introduced_facts[0] || '状态已更新'}</span></> : <span>暂无状态变更</span>}</div>{selectedCandidate && <button disabled={props.accepting || props.dirty} onClick={props.onAccept}>审阅并 Commit</button>}</footer>

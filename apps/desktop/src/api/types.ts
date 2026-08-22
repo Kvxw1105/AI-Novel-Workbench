@@ -251,7 +251,7 @@ export type BlueprintAcceptResult = {
 /** Single-chapter automatic-director intent. ``rules`` and ``auto`` run the
  *  same deterministic acceptance pipeline server-side; the value is only
  *  recorded for auditing. ``auto`` stays scoped to one chapter step. */
-export type DirectorMode = 'rules' | 'auto'
+export type DirectorMode = 'rules' | 'auto' | 'manual'
 
 export type DirectorStepRequest = {
   mode: DirectorMode
@@ -307,7 +307,7 @@ export type DirectorStepResult = {
   state: AppliedState | null
 }
 
-export type DirectorRunStatus = 'running' | 'advancing' | 'paused' | 'completed' | 'cancelled' | 'failed'
+export type DirectorRunStatus = 'running' | 'advancing' | 'paused' | 'completed' | 'cancelled' | 'failed' | 'awaiting_approval'
 
 export type DirectorRunRequest = {
   chapter_count: number
@@ -344,9 +344,51 @@ export type DirectorRun = {
   max_provider_calls_per_chapter: number
   reject_on_warn: boolean
   stop_reason: string | null
+  /** Pending boundary stop request (pause/cancel) while the driver is
+   *  mid-step; the UI shows "正在停止" while it is set. */
+  stop_request: 'pause' | 'cancel' | null
+  /** Highest persisted event sequence for this run; the events stream uses
+   *  it as the catch-up cursor. */
+  last_event_sequence: number
+  /** Manual-mode park record; non-null only while the run waits for the
+   *  author to accept/reject its candidate. */
+  pending_approval: {
+    run_id: string
+    candidate_id: string
+    chapter_id: string
+    chapter_number: number
+    created_at: string
+  } | null
   created_at: string
   updated_at: string
   steps: DirectorRunStep[]
+}
+
+export type DirectorEventType =
+  | 'run_started'
+  | 'chapter_started'
+  | 'token'
+  | 'candidate_ready'
+  | 'quality_checked'
+  | 'awaiting_approval'
+  | 'committed'
+  | 'state_updated'
+  | 'pause_requested'
+  | 'paused'
+  | 'resumed'
+  | 'completed'
+  | 'cancelled'
+  | 'failed'
+  | 'candidate_rejected'
+
+export type DirectorRunEvent = {
+  run_id: string
+  sequence: number
+  event_type: DirectorEventType
+  chapter_id: string | null
+  chapter_number: number | null
+  payload: Record<string, unknown>
+  created_at: string
 }
 
 export type DirectorRunAdvanceResult = {
