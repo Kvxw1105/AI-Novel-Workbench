@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import collections.abc
 import json
 import os
 import urllib.error
@@ -186,6 +187,105 @@ class OpenAICompatibleModelAdapter:
         payload = self._build_payload(chapter, instruction)
         raw = self._request(payload)
         return self._parse_content(raw)
+
+    def stream_generate(
+        self, *, chapter: Chapter, instruction: str
+    ) -> collections.abc.Iterator[str]:
+        """Generate with ``stream: true`` and yield content deltas as they
+        arrive from the provider's SSE stream.
+
+        Safety mirrors ``generate``: input context is bounded before sending,
+        the accumulated output is capped at ``max_response_bytes``, a
+        ``finish_reason=length`` truncation is refused (raising
+        :class:`ModelRequestError`), and the API key never reaches error text.
+        """
+        payload = self._build_payload(chapter, instruction)
+        payload["stream"] = True
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        url = f"{self.base_url}/chat/completions"
+        request = urllib.request.Request(
+            url,
+            data=body,
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            response = self._opener.open(request, timeout=self.timeout_seconds)
+        except urllib.error.HTTPError as error:
+            with error:
+                pass
+            raise ModelRequestError(
+                self._sanitize(
+                    f"openai-compatible provider returned HTTP {error.code}"
+                )
+            ) from error
+        except (urllib.error.URLError, TimeoutError, OSError) as error:
+            raise ModelRequestError(
+                self._sanitize(
+                    f"openai-compatible provider request failed: "
+                    f"{error.__class__.__name__}"
+                )
+            ) from error
+
+        total_bytes = 0
+        truncated_finish_reason = False
+        try:
+            with response:
+                for raw_line in response:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_text = line[len("data:"):].strip()
+                    if data_text == "[DONE]":
+                        break
+                    try:
+                        data = json.loads(data_text)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(data, dict):
+                        continue
+                    try:
+                        choice = data["choices"][0]
+                    except (KeyError, IndexError, TypeError):
+                        continue
+                    if not isinstance(choice, dict):
+                        continue
+                    finish = choice.get("finish_reason")
+                    if finish == "length":
+                        truncated_finish_reason = True
+                    try:
+                        delta = choice["delta"]
+                        content = delta.get("content") if isinstance(delta, dict) else None
+                    except (AttributeError, TypeError):
+                        content = None
+                    if not isinstance(content, str) or not content:
+                        continue
+                    total_bytes += len(content.encode("utf-8"))
+                    if total_bytes > self.max_response_bytes:
+                        raise ModelRequestError(
+                            self._sanitize(
+                                "openai-compatible provider stream exceeded the "
+                                f"{self.max_response_bytes} byte limit"
+                            )
+                        )
+                    yield content
+        except (urllib.error.URLError, TimeoutError, OSError) as error:
+            raise ModelRequestError(
+                self._sanitize(
+                    f"openai-compatible provider stream failed: "
+                    f"{error.__class__.__name__}"
+                )
+            ) from error
+        if truncated_finish_reason:
+            raise ModelRequestError(
+                self._sanitize(
+                    "openai-compatible provider stream was truncated "
+                    "(finish_reason=length); refusing truncated output"
+                )
+            )
 
     def normalize_outline(self, *, source_text: str, source_format: str) -> str:
         """Ask the provider to normalize a raw outline into schema-valid JSON.

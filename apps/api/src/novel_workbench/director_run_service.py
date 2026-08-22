@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
@@ -81,6 +82,38 @@ class DirectorRunService:
                 "SELECT * FROM director_run_steps WHERE run_id = ? ORDER BY step_number",
                 (run_id,),
             ).fetchall()
+        return self._serialize_run(row, steps)
+
+    def active_run(self, project_id: str) -> dict[str, Any] | None:
+        """Return the newest non-terminal run of a project, if any.
+
+        ``advancing`` is included: it is the in-flight state a run is left in
+        when the process dies mid-step, so after a restart the frontend can
+        rediscover that run and resume it (resume accepts ``advancing``).
+        """
+        if self.repository.get_project(project_id) is None:
+            raise RepositoryNotFoundError(f"project {project_id} was not found")
+        with self.repository.database.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM director_runs
+                WHERE project_id = ?
+                  AND status IN ('running', 'paused', 'advancing')
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT 1
+                """,
+                (project_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            steps = connection.execute(
+                "SELECT * FROM director_run_steps WHERE run_id = ? ORDER BY step_number",
+                (row["id"],),
+            ).fetchall()
+        return self._serialize_run(row, steps)
+
+    @staticmethod
+    def _serialize_run(row: sqlite3.Row, steps: list) -> dict[str, Any]:
         return {
             "id": row["id"],
             "project_id": row["project_id"],
@@ -194,7 +227,17 @@ class DirectorRunService:
         )
 
     def resume(self, run_id: str) -> dict[str, Any]:
-        return self._transition(run_id, allowed=("paused",), target="running", reason=None)
+        """Resume a run.
+
+        ``paused`` is the explicit user pause. ``advancing`` is the in-flight
+        state a run is stranded in when the process dies or restarts mid-step
+        — no step is actually executing anymore (the claim is not ownerless in
+        the DB but nothing is driving it), so resuming re-arms the run and
+        lets the frontend drive the next step.
+        """
+        return self._transition(
+            run_id, allowed=("paused", "advancing"), target="running", reason=None
+        )
 
     def cancel(self, run_id: str) -> dict[str, Any]:
         return self._transition(

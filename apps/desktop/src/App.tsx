@@ -2,8 +2,8 @@ import { useCallback, useEffect, useReducer, useRef, useState } from 'react'
 import {
   AlertCircle, ArrowLeft, BookOpen, Bot, ChevronDown, CircleCheck, CircleGauge,
   FileText, Focus, GitCommitHorizontal, Library, LoaderCircle, Menu, Network,
-  PenLine, Play, Plus, RefreshCw, Search, Sparkles, Users, Volume2, VolumeX,
-  WandSparkles, X,
+  PenLine, Play, Plus, RefreshCw, Search, Sparkles, Square, Users, Volume2,
+  VolumeX, WandSparkles, X,
 } from 'lucide-react'
 
 import { ApiError, apiClient } from './api/client'
@@ -80,6 +80,10 @@ function App() {
   // Monotonic epoch handed to the reducer so a late response of an older
   // batch generation can never overwrite a newer one.
   const batchEpochRef = useRef(0)
+  // Same epoch pattern for streaming generation, plus a handle to abort the
+  // in-flight SSE request (the stop button in the manuscript area).
+  const streamEpochRef = useRef(0)
+  const streamAbortRef = useRef<AbortController | null>(null)
   const chapter = state.activeProject?.chapters.find(
     item => item.id === state.activeChapterId,
   ) ?? state.activeProject?.chapters[0] ?? null
@@ -123,7 +127,7 @@ function App() {
     dispatch({ type: 'loadStarted' })
     try {
       const project = await apiClient.getProject(projectId)
-      const [stateSnapshot, blueprint, appliedState, stateCandidates] = await Promise.all([
+      const [stateSnapshot, blueprint, appliedState, stateCandidates, activeRun] = await Promise.all([
         apiClient.getProjectState(projectId).catch(error => {
           if (!(error instanceof ApiError) || error.status !== 404) throw error
           return null
@@ -135,6 +139,10 @@ function App() {
         // project without either is a normal, non-fatal state.
         apiClient.getAppliedState(projectId).catch(() => null),
         apiClient.listStateCandidates(projectId).catch(() => []),
+        // Run discovery: after a page refresh or an API restart the client
+        // re-attaches to any still-live director run (running / paused /
+        // advancing) instead of losing track of the auto-writing loop.
+        apiClient.activeDirectorRun(projectId).catch(() => null),
       ])
       dispatch({ type: 'projectSelected', project, stateSnapshot })
       dispatch({ type: 'blueprintLoaded', projectId, blueprint })
@@ -143,6 +151,9 @@ function App() {
       setBlueprintOpen(false)
       setStateOpen(false)
       setView('workspace')
+      if (activeRun?.run) {
+        void restoreDirectorRun(activeRun.run)
+      }
     } catch (error) {
       dispatch({ type: 'failed', message: messageFromError(error) })
     }
@@ -320,7 +331,10 @@ function App() {
   }
 
   const resumeDirectorRun = async () => {
-    if (!directorRun || directorRunBusy || directorRun.status !== 'paused') return
+    if (!directorRun || directorRunBusy) return
+    // Both explicit pauses and runs stranded in 'advancing' (process died
+    // mid-step) can be re-armed and driven again.
+    if (directorRun.status !== 'paused' && directorRun.status !== 'advancing') return
     try {
       const resumed = await apiClient.resumeDirectorRun(directorRun.id)
       setDirectorRun(resumed)
@@ -328,6 +342,25 @@ function App() {
     } catch (error) {
       dispatch({ type: 'failed', message: messageFromError(error) })
     }
+  }
+
+  /** Recovery path after a page refresh or API restart: re-attach to a run
+   *  that is still live. Running runs are driven again immediately (the
+   *  auto-writing loop continues); advancing runs are resumed first (their
+   *  driver died mid-step); paused runs are surfaced so the author can
+   *  resume them explicitly. */
+  const restoreDirectorRun = async (run: DirectorRun) => {
+    setDirectorRun(run)
+    if (run.status === 'running') {
+      await driveDirectorRun(run)
+    } else if (run.status === 'advancing') {
+      const resumed = await apiClient.resumeDirectorRun(run.id).catch(() => null)
+      if (resumed) {
+        setDirectorRun(resumed)
+        await driveDirectorRun(resumed)
+      }
+    }
+    // paused → the director panel shows 继续运行.
   }
 
   const generateCandidatesBatch = async () => {
@@ -349,6 +382,53 @@ function App() {
     } catch (error) {
       dispatch({ type: 'failed', message: messageFromError(error) })
     }
+  }
+
+  const generateStreaming = async () => {
+    // Stream one candidate into the manuscript area. The dirty draft is
+    // flushed first so the stream is based on the revision the author sees;
+    // the live text is only a preview — Canon changes only if the finished
+    // candidate is accepted.
+    let currentChapter = chapter
+    if (!currentChapter) return
+    if (state.dirty) currentChapter = await saveDraft()
+    if (!currentChapter) return
+    streamEpochRef.current += 1
+    const epoch = streamEpochRef.current
+    const abort = new AbortController()
+    streamAbortRef.current = abort
+    dispatch({ type: 'streamStarted', chapterId: currentChapter.id, epoch })
+    try {
+      const candidate = await apiClient.streamCandidate(
+        currentChapter.id,
+        '推进未知威胁，并保持当前视角与克制悬疑语气',
+        text => {
+          dispatch({ type: 'streamToken', chapterId: currentChapter.id, epoch, text })
+        },
+        abort.signal,
+      )
+      dispatch({ type: 'streamFinished', chapterId: currentChapter.id, epoch, candidate })
+      playTile()
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') {
+        // A deliberate user stop: not an error, just clear the preview.
+        dispatch({ type: 'streamAborted', chapterId: currentChapter.id, epoch })
+        return
+      }
+      dispatch({
+        type: 'streamFailed',
+        chapterId: currentChapter.id,
+        epoch,
+        message: messageFromError(error),
+      })
+    } finally {
+      streamAbortRef.current = null
+    }
+  }
+
+  const stopStreaming = () => {
+    // Aborting mid-stream leaves no candidate and no Canon change server-side.
+    streamAbortRef.current?.abort()
   }
 
   const acceptSelectedCandidate = async () => {
@@ -465,6 +545,10 @@ function App() {
         saving={state.saving}
         dirty={state.dirty}
         generating={state.generating}
+        streaming={state.streaming}
+        streamText={state.streamText}
+        onStreamGenerate={() => void generateStreaming()}
+        onStreamStop={stopStreaming}
         accepting={state.accepting}
 pendingStateCandidate={pendingStateCandidate}
         appliedState={state.appliedState}
@@ -617,6 +701,10 @@ type WorkspaceProps = {
   saving: boolean
   dirty: boolean
   generating: boolean
+  streaming: boolean
+  streamText: string
+  onStreamGenerate: () => void
+  onStreamStop: () => void
   accepting: boolean
 pendingStateCandidate: StateCandidate | null
   appliedState: AppliedState | null
@@ -657,7 +745,7 @@ function Workspace(props: WorkspaceProps) {
     <div className={`workspace-body ${props.leftOpen ? '' : 'left-closed'} ${props.rightOpen ? '' : 'right-closed'}`}>
       <aside className="left-sidebar"><div className="sidebar-top"><button className="icon-button" onClick={() => props.setLeftOpen(false)}><Menu size={17} /></button><button className="add-chapter" onClick={props.onCreateChapter}><Plus size={15} />新章节</button></div><nav><p>创作</p><button className="active"><PenLine size={16} />正文写作<span>{props.chapter.number}</span></button><button onClick={props.onOpenBlueprint}><BookOpen size={16} />卷章大纲</button><p>故事</p><button><Users size={16} />人物档案</button><button><Network size={16} />关系场</button><button onClick={props.onOpenState}><CircleGauge size={16} />叙事状态{(props.pendingStateCandidate || props.appliedState?.stale) && <i className="nav-warn-dot" />}</button><button><Library size={16} />世界设定</button><p>智能</p><button><WandSparkles size={16} />AI 导演<i /></button><button><FileText size={16} />Prompt 资产</button></nav><div className="chapter-list"><div><span>章节</span><ChevronDown size={14} /></div>{props.project.chapters.map(item => <button className={item.id === props.chapter.id ? 'active' : ''} key={item.id} onClick={() => props.onSwitchChapter(item.id)}><span>{item.number} {item.title}</span>{item.id === props.chapter.id && <CircleCheck size={13} />}</button>)}</div></aside>
       {!props.leftOpen && <button className="rail-toggle left" onClick={() => props.setLeftOpen(true)} aria-label="展开左栏"><Menu size={16} /></button>}
-      <article className="manuscript-area"><div className="paper"><div className="chapter-kicker">{props.project.genre || '未定类型'} · CANON</div><input className="chapter-title" value={`第${props.chapter.number}章　${props.chapter.title}`} readOnly aria-label="章节标题" /><div className="chapter-rule"><span /><i>{props.chapter.number}</i><span /></div><textarea value={props.draftText} onChange={event => props.onDraftChange(event.target.value)} spellCheck={false} aria-label="正文编辑器" placeholder="从这里写下第一句话……" /><div className="paper-footer"><span>{props.draftText.replace(/\s/g, '').length} 字</span><span>SQLite revision {props.chapter.revision}</span></div></div>{props.generating && <div className="stream-indicator"><span className="stream-orb" /><div><b>AI 正在生成候选</b><small>Canon 保持不变 · 正在读取当前章节上下文</small></div></div>}</article>
+      <article className="manuscript-area"><div className="paper"><div className="chapter-kicker">{props.project.genre || '未定类型'} · CANON</div><input className="chapter-title" value={`第${props.chapter.number}章　${props.chapter.title}`} readOnly aria-label="章节标题" /><div className="chapter-rule"><span /><i>{props.chapter.number}</i><span /></div><textarea value={props.draftText} onChange={event => props.onDraftChange(event.target.value)} spellCheck={false} aria-label="正文编辑器" placeholder="从这里写下第一句话……" />{props.streaming && <div className="stream-draft" aria-live="polite"><div className="stream-draft-head"><span className="stream-orb" /><b>AI 正在续写</b><small>实时预览 · 尚未写入 Canon</small><button className="stop-stream" onClick={props.onStreamStop} aria-label="停止生成"><Square size={12} />停止</button></div><p>{props.streamText}<span className="stream-caret" /></p></div>}<div className="paper-footer"><span>{props.draftText.replace(/\s/g, '').length} 字</span><span>SQLite revision {props.chapter.revision}</span></div></div>{props.generating && !props.streaming && <div className="stream-indicator"><span className="stream-orb" /><div><b>AI 正在生成候选</b><small>Canon 保持不变 · 正在读取当前章节上下文</small></div></div>}</article>
       {!props.rightOpen && <button className="rail-toggle right" onClick={() => props.setRightOpen(true)} aria-label="展开右栏"><Bot size={16} /></button>}
       <aside className="right-sidebar"><div className="inspector-title"><div><span className="agent-mark"><Bot size={16} /></span><span><b>AI 创作副驾</b><small>{props.generating ? '正在生成候选…' : props.candidateBatch ? '候选等待审阅' : providerLabel}</small></span></div><button className="icon-button" onClick={() => props.setRightOpen(false)}><X size={16} /></button></div>
         {props.error && <div className="inspector-error"><AlertCircle size={14} />{props.error}</div>}
@@ -669,8 +757,8 @@ function Workspace(props: WorkspaceProps) {
           return <article key={candidate.id} className={`candidate-card ${selected ? 'selected' : ''}`} aria-label={`候选 ${candidate.index_in_batch + 1}/${batch.requested_count}`}><div className="candidate-card-head"><span>候选 {candidate.index_in_batch + 1}/{batch.requested_count}</span><small>基于 r{candidate.source_revision}</small></div>{metrics ? <div className="metrics-box"><small className="metrics-disclaimer">{metrics.disclaimer}</small><div className="metrics-chips">{metrics.dimensions.map(dimension => <span key={dimension.name} className={`metric-chip ${dimension.status}`}>{dimension.name} {dimension.score}（{metricStatusLabel[dimension.status]}）</span>)}</div><div className="issues-list"><b>主要问题</b>{metrics.issues.length > 0 ? metrics.issues.map(issue => <span key={issue}>· {issue}</span>) : <span>未发现明显机械问题</span>}</div></div> : <small className="metrics-disclaimer metrics-empty">无质量评价（评价器未运行）</small>}<p className="candidate-content">{addition}</p><div className="candidate-card-actions">{selected ? <button className="select-button selected" disabled aria-label={`候选 ${candidate.index_in_batch + 1} 已选择`}>已选择</button> : <button className="select-button" onClick={() => props.onSelectCandidate(candidate.id)} aria-label={`选择候选 ${candidate.index_in_batch + 1}`}>选择</button>}<button className="discard-button" onClick={() => props.onDiscardCandidate(candidate.id)} aria-label={`放弃候选 ${candidate.index_in_batch + 1}`}>放弃</button></div></article>
         })}</div><div className="candidate-actions"><button className="primary-button" disabled={!props.selectedCandidateId || props.accepting || props.dirty} onClick={props.onAccept}>{props.accepting ? <><LoaderCircle className="spin" size={15} />采纳中</> : <><GitCommitHorizontal size={15} />{props.dirty ? '等待正文保存' : '采纳所选为正文'}</>}</button></div><div className="batch-warnings"><span>已调用 {batch.calls_made} 次 · Provider: {batch.provider_name}</span>{batch.warnings.map(warning => <small key={warning}>· {warning}</small>)}</div></div> : <><div className="agent-section"><p>下一步建议</p><div className="suggestion"><span>01</span><div><b>推进未知威胁</b><small>让声音来源靠近，但暂不揭示实体。</small></div></div><div className="suggestion"><span>02</span><div><b>保持当前视角</b><small>候选继承现有正文与章节 revision。</small></div></div></div><div className="agent-section"><p>导演授权</p><div className="segmented">{([['manual','逐次审批'],['rules','规则审批'],['auto','连续自动']] as const).map(([id, label]) => <button key={id} className={props.commitMode === id ? 'active' : ''} onClick={() => props.setCommitMode(id)}>{label}</button>)}</div>{props.commitMode !== 'manual' && <div className="director-policy"><div className="policy-row"><span>合格阈值</span><div className="threshold-selector">{DIRECTOR_THRESHOLDS.map(threshold => <button key={threshold} className={props.directorPolicy.min_overall_score === threshold ? 'active' : ''} onClick={() => props.setDirectorPolicy({ ...props.directorPolicy, min_overall_score: threshold })}>{threshold.toFixed(2)}</button>)}</div></div><div className="policy-row"><span>警告也暂停</span><button className={`policy-switch ${props.directorPolicy.reject_on_warn ? 'on' : ''}`} role="switch" aria-checked={props.directorPolicy.reject_on_warn} onClick={() => props.setDirectorPolicy({ ...props.directorPolicy, reject_on_warn: !props.directorPolicy.reject_on_warn })}><i /></button></div><small className="cost-note">预计每章真实调用 Provider {expectedProviderCalls(props.batchCount)} 次 · 预算 = 候选数</small><small className="mode-help">{props.commitMode === 'auto' ? '连续自动：按章生成、评估、Commit 并应用叙事状态；每章结束后均可暂停或取消。' : '规则审批：合格自动 Commit 并应用叙事状态；不合格保留候选，转人工选择。'}</small></div>}</div></>}
 {props.directorResult && <div className={`director-result ${props.directorResult.status}`}><div className="director-result-head"><span className={`director-badge ${props.directorResult.status}`}>{props.directorResult.status === 'committed' ? <CircleCheck size={13} /> : <AlertCircle size={13} />}{directorReasonLabel[props.directorResult.reason.code] ?? (props.directorResult.status === 'committed' ? '已提交' : '已暂停')}</span><small>{props.directorResult.mode === 'rules' ? '规则审批' : '连续自动'} · {props.directorResult.calls_made} 次调用 · {props.directorResult.provider_name ?? '未知供应商'}</small></div><p className="director-reason"><b>{props.directorResult.reason.code}</b>{props.directorResult.reason.detail}</p><div className="evidence-list">{props.directorResult.candidate_evidence.map(evidence => <div key={evidence.candidate.id} className="evidence-row"><span className={evidence.eligible ? 'eligible' : ''}>{evidence.eligible ? '合格' : '暂停'} · 候选 {evidence.index_in_batch != null ? evidence.index_in_batch + 1 : '—'}</span><i>overall {evidence.overall_score != null ? evidence.overall_score.toFixed(2) : '—'}</i><small>{evidence.rejection_codes.length > 0 ? evidence.rejection_codes.map(code => rejectionCodeLabel[code] ?? code).join(' · ') : '可自动采纳'}</small></div>)}</div></div>}
-        {props.commitMode === 'auto' && <div className="bounded-run"><div className="bounded-run-head"><span>连续创作</span><small>{props.directorRun ? `${props.directorRun.completed_chapters}/${props.directorRun.requested_chapters} 章 · ${props.directorRun.status}` : '最多 5 章'}</small></div><div className="chapter-count-selector">{([1, 2, 3, 4, 5] as const).map(count => <button key={count} disabled={props.directorRunBusy} className={props.runChapterCount === count ? 'active' : ''} onClick={() => props.setRunChapterCount(count)}>{count}</button>)}</div>{props.directorRun && <div className="run-progress"><i style={{ width: `${props.directorRun.completed_chapters / props.directorRun.requested_chapters * 100}%` }} /><span>{props.directorRun.stop_reason ?? (props.directorRun.status === 'completed' ? '全部章节已提交' : '章间可暂停或取消')}</span></div>}<div className="run-controls">{props.directorRun?.status === 'paused' && <button onClick={props.onDirectorRunResume}>继续</button>}{props.directorRunBusy && <button onClick={props.onDirectorRunPause}>本章后暂停</button>}{props.directorRun && ['running', 'advancing', 'paused'].includes(props.directorRun.status) && <button onClick={props.onDirectorRunCancel}>取消</button>}</div></div>}
-        <div className="agent-run"><div className="count-selector" aria-label="选择生成候选数量">{([2, 3] as const).map(count => <button key={count} className={props.batchCount === count ? 'active' : ''} onClick={() => props.setBatchCount(count)}>{count} 个</button>)}</div><button className="primary-button" disabled={props.generating || props.directorBusy || props.directorRunBusy || Boolean(batch)} onClick={props.commitMode === 'manual' ? props.onGenerate : props.commitMode === 'rules' ? props.onDirectorRun : props.onDirectorRunStart}>{props.generating || props.directorBusy || props.directorRunBusy ? <><LoaderCircle className="spin" size={16} />{props.commitMode === 'manual' ? '生成中' : props.directorRunBusy && props.directorRun ? `连续创作 ${props.directorRun.completed_chapters + 1}/${props.directorRun.requested_chapters}` : '导演执行中'}</> : <><Play size={16} />{props.commitMode === 'manual' ? `生成 ${props.batchCount} 个续写候选` : props.commitMode === 'rules' ? `规则审批 · ${props.batchCount} 个候选` : `连续创作 ${props.runChapterCount} 章`}</>}</button><p className="cost-note">{batch ? `本次已调用 ${batch.provider_name} ${batch.calls_made} 次 · 无重试 · 具体费用按供应商计费` : props.commitMode === 'manual' ? `将真实调用 Provider ${props.batchCount} 次 · 无隐式重试 · 费用按配置计费` : props.commitMode === 'auto' ? `上限 ${props.runChapterCount * props.batchCount} 次调用 · 每章完成后可安全停止` : `预计真实调用 Provider ${props.batchCount} 次 · 合格即自动 Commit · 费用按配置计费`}</p><div className="model-badge"><i />{providerLabel}</div></div>
+        {props.commitMode === 'auto' && <div className="bounded-run"><div className="bounded-run-head"><span>连续创作</span><small>{props.directorRun ? `${props.directorRun.completed_chapters}/${props.directorRun.requested_chapters} 章 · ${props.directorRun.status === 'advancing' ? '已恢复运行' : props.directorRun.status}` : '最多 5 章'}</small></div><div className="chapter-count-selector">{([1, 2, 3, 4, 5] as const).map(count => <button key={count} disabled={props.directorRunBusy} className={props.runChapterCount === count ? 'active' : ''} onClick={() => props.setRunChapterCount(count)}>{count}</button>)}</div>{props.directorRun && <div className="run-progress"><i style={{ width: `${props.directorRun.completed_chapters / props.directorRun.requested_chapters * 100}%` }} /><span>{props.directorRun.stop_reason ?? (props.directorRun.status === 'completed' ? '全部章节已提交' : props.directorRun.status === 'advancing' ? '上次运行中断，可继续驱动' : '章间可暂停或取消')}</span></div>}<div className="run-controls">{props.directorRun && (props.directorRun.status === 'paused' || props.directorRun.status === 'advancing') && <button onClick={props.onDirectorRunResume}>继续</button>}{props.directorRunBusy && <button onClick={props.onDirectorRunPause}>本章后暂停</button>}{props.directorRun && ['running', 'advancing', 'paused'].includes(props.directorRun.status) && <button onClick={props.onDirectorRunCancel}>取消</button>}</div></div>}
+        <div className="agent-run"><div className="count-selector" aria-label="选择生成候选数量">{([2, 3] as const).map(count => <button key={count} className={props.batchCount === count ? 'active' : ''} onClick={() => props.setBatchCount(count)}>{count} 个</button>)}</div><button className="primary-button" disabled={props.generating || props.directorBusy || props.directorRunBusy || Boolean(batch)} onClick={props.commitMode === 'manual' ? props.onGenerate : props.commitMode === 'rules' ? props.onDirectorRun : props.onDirectorRunStart}>{props.generating || props.directorBusy || props.directorRunBusy ? <><LoaderCircle className="spin" size={16} />{props.commitMode === 'manual' ? '生成中' : props.directorRunBusy && props.directorRun ? `连续创作 ${props.directorRun.completed_chapters + 1}/${props.directorRun.requested_chapters}` : '导演执行中'}</> : <><Play size={16} />{props.commitMode === 'manual' ? `生成 ${props.batchCount} 个续写候选` : props.commitMode === 'rules' ? `规则审批 · ${props.batchCount} 个候选` : `连续创作 ${props.runChapterCount} 章`}</>}</button><button className="secondary-button stream-button" disabled={props.streaming || props.generating || props.directorBusy || props.directorRunBusy} onClick={props.onStreamGenerate}>{props.streaming ? <><LoaderCircle className="spin" size={14} />续写中</> : <><WandSparkles size={14} />流式续写</>}</button><p className="cost-note">{batch ? `本次已调用 ${batch.provider_name} ${batch.calls_made} 次 · 无重试 · 具体费用按供应商计费` : props.commitMode === 'manual' ? `将真实调用 Provider ${props.batchCount} 次 · 无隐式重试 · 费用按配置计费` : props.commitMode === 'auto' ? `上限 ${props.runChapterCount * props.batchCount} 次调用 · 每章完成后可安全停止` : `预计真实调用 Provider ${props.batchCount} 次 · 合格即自动 Commit · 费用按配置计费`}</p><div className="model-badge"><i />{providerLabel}</div></div>
       </aside>
     </div>
     <footer className="state-diff"><div><GitCommitHorizontal size={16} /><span><b>State Diff</b><small>{selectedCandidate ? `候选 ${selectedCandidate.index_in_batch + 1} 已选中 · 尚未进入 Canon` : batch ? '候选尚未进入 Canon' : props.lastState ? `revision ${props.lastState.chapter_revision} 已提交` : '等待第一次 Commit'}</small></span></div><div className="diff-items">{selectedCandidate ? <span><i className="plus">+</i>{selectedAddition.replace(/\s/g, '').length} 字待审内容</span> : batch ? <span><i>~</i>{batch.candidates.length} 个候选中</span> : props.lastState ? <><span><i className="plus">+</i>{props.lastState.state.word_count} 字 Canon</span><span><i>~</i>{props.lastState.state.introduced_facts[0] || '状态已更新'}</span></> : <span>暂无状态变更</span>}</div>{selectedCandidate && <button disabled={props.accepting || props.dirty} onClick={props.onAccept}>审阅并 Commit</button>}</footer>

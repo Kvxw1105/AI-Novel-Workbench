@@ -2220,3 +2220,205 @@ describe('automatic director step', () => {
     expect(late.directorResult).toBeNull()
   })
 })
+
+describe('streaming candidate generation', () => {
+  function openProject(): WorkspaceState {
+    return workspaceReducer(initialWorkspaceState, {
+      type: 'projectSelected',
+      project,
+    })
+  }
+
+  it('starts a stream from a clean slate and accumulates tokens', () => {
+    const started = workspaceReducer(openProject(), {
+      type: 'streamStarted',
+      chapterId: 'chapter-1',
+      epoch: 1,
+    })
+
+    expect(started.streaming).toBe(true)
+    expect(started.generating).toBe(true)
+    expect(started.streamText).toBe('')
+    // A new stream supersedes any un-reviewed candidate.
+    expect(started.pendingCandidate).toBeNull()
+
+    const afterFirst = workspaceReducer(started, {
+      type: 'streamToken',
+      chapterId: 'chapter-1',
+      epoch: 1,
+      text: '雾里',
+    })
+    const afterSecond = workspaceReducer(afterFirst, {
+      type: 'streamToken',
+      chapterId: 'chapter-1',
+      epoch: 1,
+      text: '的广播',
+    })
+
+    expect(afterSecond.streamText).toBe('雾里的广播')
+    expect(afterSecond.draftText).toBe('作者正文')
+    expect(afterSecond.dirty).toBe(false)
+  })
+
+  it('drops tokens from an older stream epoch', () => {
+    const started = workspaceReducer(openProject(), {
+      type: 'streamStarted',
+      chapterId: 'chapter-1',
+      epoch: 2,
+    })
+
+    const stale = workspaceReducer(started, {
+      type: 'streamToken',
+      chapterId: 'chapter-1',
+      epoch: 1,
+      text: '迟到的片段',
+    })
+
+    expect(stale.streamText).toBe('')
+  })
+
+  it('drops tokens once the user has left the chapter', () => {
+    const twoChapterProject: Project = {
+      ...project,
+      chapters: [
+        ...project.chapters,
+        {
+          id: 'chapter-2',
+          project_id: 'project-1',
+          number: 2,
+          title: '雾港来信',
+          canon_text: '',
+          revision: 0,
+          created_at: '2026-08-10T00:00:00Z',
+          updated_at: '2026-08-10T00:00:00Z',
+        },
+      ],
+    }
+    const opened = workspaceReducer(initialWorkspaceState, {
+      type: 'projectSelected',
+      project: twoChapterProject,
+    })
+    const started = workspaceReducer(opened, {
+      type: 'streamStarted',
+      chapterId: 'chapter-1',
+      epoch: 3,
+    })
+    const moved = workspaceReducer(started, {
+      type: 'chapterSelected',
+      chapterId: 'chapter-2',
+    })
+
+    const late = workspaceReducer(moved, {
+      type: 'streamToken',
+      chapterId: 'chapter-1',
+      epoch: 3,
+      text: '迟到的片段',
+    })
+
+    expect(late.streamText).toBe('')
+  })
+
+  it('finishes a stream into the reviewable pending candidate', () => {
+    const started = workspaceReducer(openProject(), {
+      type: 'streamStarted',
+      chapterId: 'chapter-1',
+      epoch: 4,
+    })
+    const withTokens = workspaceReducer(started, {
+      type: 'streamToken',
+      chapterId: 'chapter-1',
+      epoch: 4,
+      text: '雾里的广播再次响起。',
+    })
+
+    const finished = workspaceReducer(withTokens, {
+      type: 'streamFinished',
+      chapterId: 'chapter-1',
+      epoch: 4,
+      candidate,
+    })
+
+    expect(finished.pendingCandidate?.id).toBe('candidate-1')
+    expect(finished.streaming).toBe(false)
+    expect(finished.generating).toBe(false)
+    expect(finished.streamText).toBe('')
+    expect(finished.error).toBeNull()
+  })
+
+  it('ignores a late finish of an older stream (newer stream keeps its flags)', () => {
+    const started = workspaceReducer(openProject(), {
+      type: 'streamStarted',
+      chapterId: 'chapter-1',
+      epoch: 5,
+    })
+    const superseded = workspaceReducer(started, {
+      type: 'streamStarted',
+      chapterId: 'chapter-1',
+      epoch: 6,
+    })
+
+    const late = workspaceReducer(superseded, {
+      type: 'streamFinished',
+      chapterId: 'chapter-1',
+      epoch: 5,
+      candidate,
+    })
+
+    expect(late.streaming).toBe(true)
+    expect(late.generating).toBe(true)
+    expect(late.streamText).toBe('')
+    expect(late.pendingCandidate).toBeNull()
+  })
+
+  it('clears the preview when the user stops the stream', () => {
+    const started = workspaceReducer(openProject(), {
+      type: 'streamStarted',
+      chapterId: 'chapter-1',
+      epoch: 7,
+    })
+    const withTokens = workspaceReducer(started, {
+      type: 'streamToken',
+      chapterId: 'chapter-1',
+      epoch: 7,
+      text: '雾里的广播',
+    })
+
+    const aborted = workspaceReducer(withTokens, {
+      type: 'streamAborted',
+      chapterId: 'chapter-1',
+      epoch: 7,
+    })
+
+    expect(aborted.streaming).toBe(false)
+    expect(aborted.generating).toBe(false)
+    expect(aborted.streamText).toBe('')
+    expect(aborted.pendingCandidate).toBeNull()
+    expect(aborted.error).toBeNull()
+  })
+
+  it('reports a failed stream as an error without stale residue', () => {
+    const started = workspaceReducer(openProject(), {
+      type: 'streamStarted',
+      chapterId: 'chapter-1',
+      epoch: 8,
+    })
+    const withTokens = workspaceReducer(started, {
+      type: 'streamToken',
+      chapterId: 'chapter-1',
+      epoch: 8,
+      text: '雾里',
+    })
+
+    const failed = workspaceReducer(withTokens, {
+      type: 'streamFailed',
+      chapterId: 'chapter-1',
+      epoch: 8,
+      message: '模型生成中断',
+    })
+
+    expect(failed.streaming).toBe(false)
+    expect(failed.generating).toBe(false)
+    expect(failed.streamText).toBe('')
+    expect(failed.error).toBe('模型生成中断')
+  })
+})

@@ -354,3 +354,9 @@ export type DirectorRunAdvanceResult = {
   step: DirectorStepResult
 }
 
+/** Response of the run-discovery endpoint; ``run`` is null when the project
+ *  has no non-terminal (running / paused / advancing) run. */
+export type ActiveDirectorRun = {
+  run: DirectorRun | null
+}
+

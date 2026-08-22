@@ -880,3 +880,106 @@ describe('bounded director run API', () => {
     ])
   })
 })
+
+describe('streaming candidate generation', () => {
+  const sseHeaders = { 'Content-Type': 'text/event-stream' }
+
+  it('parses SSE tokens and resolves with the finished candidate', async () => {
+    const sse = [
+      'data: {"event":"token","text":"雾里"}\n\n',
+      'data: {"event":"token","text":"的广播再次响起"}\n\n',
+      `data: {"event":"done","candidate":${JSON.stringify(candidate)}}\n\n`,
+    ].join('')
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(sse, { status: 200, headers: sseHeaders }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+    const tokens: string[] = []
+
+    const result = await client.streamCandidate(
+      'chapter-1',
+      '推进未知威胁',
+      text => tokens.push(text),
+    )
+
+    expect(tokens).toEqual(['雾里', '的广播再次响起'])
+    expect(result).toEqual(candidate)
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://127.0.0.1:8765/api/chapters/chapter-1/candidates/stream',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ instruction: '推进未知威胁' }),
+      }),
+    )
+  })
+
+  it('handles tokens split across network chunks', async () => {
+    // Simulate a stream that arrives in two separate reads, with a boundary
+    // cutting through a token event.
+    const chunkOne = 'data: {"event":"token","text":"雾里的广播"}\n'
+    const chunkTwo = 'data: {"event":"done","candidate":' + JSON.stringify(candidate) + '}\n\n'
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(chunkOne))
+        controller.enqueue(new TextEncoder().encode(chunkTwo))
+        controller.close()
+      },
+    })
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(body, { status: 200, headers: sseHeaders }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+    const tokens: string[] = []
+
+    const result = await client.streamCandidate('chapter-1', 'x', text => tokens.push(text))
+
+    expect(tokens).toEqual(['雾里的广播'])
+    expect(result).toEqual(candidate)
+  })
+
+  it('rejects with an ApiError on an error event', async () => {
+    const sse = 'data: {"event":"error","code":"model_unavailable","message":"模型生成中断。"}\n\n'
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(sse, { status: 200, headers: sseHeaders }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    await expect(
+      client.streamCandidate('chapter-1', '推进未知威胁', () => {}),
+    ).rejects.toMatchObject({ status: 502 })
+  })
+
+  it('rejects a non-ok response before reading the stream', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ detail: { code: 'not_found' } }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    await expect(
+      client.streamCandidate('missing', '推进未知威胁', () => {}),
+    ).rejects.toMatchObject({ status: 404 })
+  })
+
+  it('aborting the signal aborts the read', async () => {
+    const fetcher = vi.fn().mockImplementation((_input: string, init?: RequestInit) =>
+      Promise.resolve(new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('data: {"event":"token","text":"雾"}\n\n'))
+          // Keep the stream open until aborted; abort surfaces as a read
+          // error carrying the AbortError, exactly like a real fetch.
+          init?.signal?.addEventListener('abort', () => controller.error(new DOMException('aborted', 'AbortError')))
+        },
+      }), { status: 200, headers: sseHeaders })),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+    const abort = new AbortController()
+
+    const pending = client.streamCandidate('chapter-1', 'x', () => {}, abort.signal)
+    abort.abort()
+
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+  })
+})

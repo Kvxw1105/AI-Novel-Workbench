@@ -1,5 +1,6 @@
 import type {
   AcceptResult,
+  ActiveDirectorRun,
   AppliedState,
   Blueprint,
   BlueprintAcceptResult,
@@ -161,6 +162,14 @@ export function createApiClient(
         method: 'POST',
         body: JSON.stringify(payload),
       }),
+    activeDirectorRun: (projectId: string) =>
+      request<ActiveDirectorRun>(`/api/projects/${projectId}/director-runs/active`),
+    streamCandidate: (
+      chapterId: string,
+      instruction: string,
+      onToken: (text: string) => void,
+      signal?: AbortSignal,
+    ) => streamCandidateRequest(baseUrl, chapterId, instruction, onToken, fetcher, signal),
     getDirectorRun: (runId: string) =>
       request<DirectorRun>(`/api/director-runs/${runId}`),
     advanceDirectorRun: (runId: string) =>
@@ -178,3 +187,82 @@ export function createApiClient(
 
 
 export const apiClient = createApiClient()
+
+
+/** Stream events emitted by the SSE candidate endpoint. */
+type StreamEvent =
+  | { event: 'token'; text: string }
+  | { event: 'done'; candidate: Candidate }
+  | { event: 'error'; code: string; message: string }
+
+
+/** Consume the SSE stream of ``POST /api/chapters/{id}/candidates/stream``.
+ *
+ *  Each ``token`` event is forwarded via ``onToken`` as it arrives; the
+ *  promise resolves with the persisted candidate when the ``done`` event
+ *  fires and rejects with an :class:`ApiError` on an ``error`` event or a
+ *  non-2xx response. Aborting ``signal`` rejects with the original abort
+ *  error and, being mid-stream, leaves nothing persisted server-side. */
+async function streamCandidateRequest(
+  baseUrl: string,
+  chapterId: string,
+  instruction: string,
+  onToken: (text: string) => void,
+  fetcher: Fetcher,
+  signal?: AbortSignal,
+): Promise<Candidate> {
+  const response = await fetcher(`${baseUrl}/api/chapters/${chapterId}/candidates/stream`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'ai-novel-workbench',
+    },
+    body: JSON.stringify({ instruction }),
+    signal,
+  })
+  if (!response.ok) {
+    let detail: unknown = null
+    try {
+      detail = await response.json()
+    } catch {
+      detail = null
+    }
+    throw new ApiError(response.status, detail)
+  }
+  if (!response.body) {
+    throw new ApiError(502, { code: 'stream_unavailable', message: '无法读取流式响应。' })
+  }
+
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      let newlineIndex: number
+      while ((newlineIndex = buffer.indexOf('\n')) !== -1) {
+        const line = buffer.slice(0, newlineIndex).replace(/\r$/, '')
+        buffer = buffer.slice(newlineIndex + 1)
+        if (!line.startsWith('data: ')) continue
+        let event: StreamEvent
+        try {
+          event = JSON.parse(line.slice('data: '.length)) as StreamEvent
+        } catch {
+          continue
+        }
+        if (event.event === 'token') {
+          onToken(event.text)
+        } else if (event.event === 'done') {
+          return event.candidate
+        } else {
+          throw new ApiError(502, { code: event.code, message: event.message })
+        }
+      }
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  throw new ApiError(502, { code: 'stream_ended', message: '流在完成前意外结束。' })
+}

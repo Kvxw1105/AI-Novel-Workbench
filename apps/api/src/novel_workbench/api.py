@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import asdict
 from pathlib import Path
@@ -7,7 +8,7 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import adapters
 from .backup import BackupService
@@ -332,6 +333,21 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
         except RepositoryNotFoundError:
             raise _not_found("project", project_id) from None
 
+    @app.get("/api/projects/{project_id}/director-runs/active")
+    def get_active_director_run(project_id: str) -> dict[str, Any]:
+        """Discover the newest non-terminal run of a project.
+
+        Powers the frontend's recovery path: after a page refresh or an API
+        restart the client asks this endpoint whether a run is still live
+        (running / paused / advancing) and, if so, re-attaches to it —
+        driving it again or offering resume. Yields ``{"run": null}`` when
+        nothing is in flight.
+        """
+        try:
+            return {"run": director_run_service.active_run(project_id)}
+        except RepositoryNotFoundError:
+            raise _not_found("project", project_id) from None
+
     @app.get("/api/director-runs/{run_id}")
     def get_director_run(run_id: str) -> dict[str, Any]:
         try:
@@ -474,6 +490,41 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
                 },
             ) from None
         return asdict(candidate)
+
+    @app.post("/api/chapters/{chapter_id}/candidates/stream")
+    def stream_candidate(
+        chapter_id: str, payload: CandidateCreate
+    ) -> StreamingResponse:
+        """Stream a single candidate as server-sent events.
+
+        Events are ``data: <json>`` lines: ``{"event": "token", "text": ...}``
+        while generating, then exactly one terminal event — either
+        ``{"event": "done", "candidate": {...}}`` (the candidate is persisted
+        only now, via the same path as the non-streaming endpoint, so
+        Candidate → Canon semantics are identical) or
+        ``{"event": "error", ...}``. The chapter must exist; a missing
+        chapter is a plain 404 before any streaming starts. Aborting the
+        request mid-stream leaves Canon and the candidate table untouched.
+        """
+        try:
+            repository.get_chapter(chapter_id)
+        except RepositoryNotFoundError:
+            raise _not_found("chapter", chapter_id) from None
+
+        def event_stream() -> Any:
+            for event in service.stream_candidate(
+                chapter_id, payload.instruction.strip()
+            ):
+                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     @app.post("/api/candidates/{candidate_id}/accept")
     def accept_candidate(candidate_id: str) -> dict[str, Any]:

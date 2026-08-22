@@ -26,6 +26,14 @@ export type WorkspaceState = {
   loading: boolean
   saving: boolean
   generating: boolean
+  /** True while a streaming (SSE) candidate generation is in flight; the
+   *  live text is accumulated in ``streamText`` and is never Canon. */
+  streaming: boolean
+  streamText: string
+  /** Monotonic stream counter: identifies which started stream an arriving
+   *  token/finish belongs to, so a late event from an older stream can never
+   *  overwrite a newer one (same role as ``batchEpoch``). */
+  streamEpoch: number
   accepting: boolean
   pendingCandidate: Candidate | null
   candidateBatch: CandidateBatch | null
@@ -63,6 +71,11 @@ export type WorkspaceAction =
   | { type: 'chapterSaved'; chapter: Chapter; savedText?: string }
   | { type: 'candidateGenerationStarted' }
   | { type: 'candidateGenerated'; candidate: Candidate }
+  | { type: 'streamStarted'; chapterId: string; epoch: number }
+  | { type: 'streamToken'; chapterId: string; epoch: number; text: string }
+  | { type: 'streamFinished'; chapterId: string; epoch: number; candidate: Candidate }
+  | { type: 'streamAborted'; chapterId: string; epoch: number }
+  | { type: 'streamFailed'; chapterId: string; epoch: number; message: string }
   | { type: 'candidateAcceptanceStarted' }
   | { type: 'candidateAccepted'; result: AcceptResult }
   | { type: 'candidateCleared' }
@@ -100,6 +113,9 @@ export const initialWorkspaceState: WorkspaceState = {
   loading: false,
   saving: false,
   generating: false,
+  streaming: false,
+  streamText: '',
+  streamEpoch: 0,
   accepting: false,
   pendingCandidate: null,
   candidateBatch: null,
@@ -228,6 +244,9 @@ export function workspaceReducer(
         pendingCandidate: null,
         candidateBatch: null,
         selectedCandidateId: null,
+        streaming: false,
+        streamText: '',
+        streamEpoch: 0,
         pendingBlueprint: null,
         appliedBlueprint: null,
         blueprintBusy: false,
@@ -275,6 +294,9 @@ export function workspaceReducer(
         pendingCandidate: null,
         candidateBatch: null,
         selectedCandidateId: null,
+        streaming: false,
+        streamText: '',
+        streamEpoch: 0,
         directorResult: null,
         error: null,
       }
@@ -302,6 +324,10 @@ export function workspaceReducer(
         pendingCandidate: null,
         candidateBatch: null,
         selectedCandidateId: null,
+        generating: false,
+        streaming: false,
+        streamText: '',
+        streamEpoch: 0,
         // The previous chapter's audit card must not follow into the new one;
         // directorBusy is intentionally preserved so a still-in-flight step
         // keeps blocking a concurrent second step.
@@ -353,6 +379,63 @@ export function workspaceReducer(
         pendingCandidate: action.candidate,
         generating: false,
         error: null,
+      }
+    }
+    case 'streamStarted': {
+      // A new stream supersedes any previous pending candidate, exactly like
+      // a new batch replaces the old one: only the newest generation is
+      // reviewable against the current canon revision.
+      return {
+        ...state,
+        generating: true,
+        streaming: true,
+        streamText: '',
+        streamEpoch: action.epoch,
+        pendingCandidate: null,
+        error: null,
+      }
+    }
+    case 'streamToken': {
+      // Tokens from a stream the user has since left, or from an older
+      // stream, must never paint onto the current view.
+      if (action.chapterId !== state.activeChapterId || action.epoch !== state.streamEpoch) {
+        return state
+      }
+      return { ...state, streamText: state.streamText + action.text }
+    }
+    case 'streamFinished': {
+      // A finish from a stream the user has since left, or from an older
+      // stream, must not touch the current view — a newer stream owns the
+      // streaming flags (mirrors the batch-epoch guard).
+      if (action.chapterId !== state.activeChapterId || action.epoch !== state.streamEpoch) {
+        return state
+      }
+      return {
+        ...state,
+        pendingCandidate: action.candidate,
+        generating: false,
+        streaming: false,
+        streamText: '',
+        error: null,
+      }
+    }
+    case 'streamAborted': {
+      // A user-aborted (or superseded) stream leaves no residue.
+      if (action.chapterId !== state.activeChapterId || action.epoch !== state.streamEpoch) {
+        return state
+      }
+      return { ...state, generating: false, streaming: false, streamText: '', error: null }
+    }
+    case 'streamFailed': {
+      if (action.chapterId !== state.activeChapterId || action.epoch !== state.streamEpoch) {
+        return state
+      }
+      return {
+        ...state,
+        generating: false,
+        streaming: false,
+        streamText: '',
+        error: action.message,
       }
     }
     case 'candidateAcceptanceStarted':

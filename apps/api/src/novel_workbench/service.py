@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import collections.abc
 import hashlib
 import json
+import os
 import re
-from dataclasses import replace
+import time
+from dataclasses import asdict, replace
 from typing import Any, Protocol
 from uuid import uuid4
 
@@ -30,6 +33,10 @@ from .schemas import NormalizedBlueprint
 
 class ModelAdapter(Protocol):
     def generate(self, *, chapter: Chapter, instruction: str) -> str: ...
+
+    def stream_generate(
+        self, *, chapter: Chapter, instruction: str
+    ) -> collections.abc.Iterator[str]: ...
 
     def normalize_outline(self, *, source_text: str, source_format: str) -> str: ...
 
@@ -151,16 +158,65 @@ def _parse_outline(source_text: str) -> dict[str, Any]:
     }
 
 
+# Deterministic local continuation text. ``generate`` and ``stream_generate``
+# produce byte-identical output so a streamed candidate never differs from a
+# one-shot one; only the delivery differs.
+_DETERMINISTIC_CONTINUATION = (
+    "雾里的广播再次响起，短促的杂音之后，有人准确叫出了他的名字。"
+    "沈砚没有回头，只把那串陌生坐标记进了腕表。"
+)
+
+_PUNCT_RE = re.compile(r"[。！？；：]")
+
+
+def _split_fragments(text: str, size: int = 6) -> list[str]:
+    """Split text into small, deterministic fragments.
+
+    A fragment grows until it reaches ``size`` characters or ends at a
+    sentence/clause punctuation mark — so the streamed pieces read as natural
+    prose while staying stable across retries.
+    """
+    fragments: list[str] = []
+    buffer = ""
+    for char in text:
+        buffer += char
+        if len(buffer) >= size or _PUNCT_RE.match(char):
+            fragments.append(buffer)
+            buffer = ""
+    if buffer:
+        fragments.append(buffer)
+    return fragments
+
+
 class DeterministicModelAdapter:
     provider_name = "deterministic-local"
 
-    def generate(self, *, chapter: Chapter, instruction: str) -> str:
+    def __init__(self, *, stream_fragment_delay: float | None = None) -> None:
+        # Optional artificial pacing so the UI can show a real, observable
+        # stream with the local provider. Defaults to 0 (no sleep) for tests;
+        # override at construction or via NOVEL_WORKBENCH_STREAM_DELAY.
+        if stream_fragment_delay is None:
+            raw = os.environ.get("NOVEL_WORKBENCH_STREAM_DELAY")
+            stream_fragment_delay = float(raw) if raw else 0.0
+        self.stream_fragment_delay = stream_fragment_delay
+
+    @staticmethod
+    def _continuation_text(chapter: Chapter, instruction: str) -> str:
         lead = "\n\n" if chapter.canon_text else ""
         return (
-            f"{lead}【AI 续写 · {instruction}】\n"
-            "雾里的广播再次响起，短促的杂音之后，有人准确叫出了他的名字。"
-            "沈砚没有回头，只把那串陌生坐标记进了腕表。"
+            f"{lead}【AI 续写 · {instruction}】\n" + _DETERMINISTIC_CONTINUATION
         )
+
+    def generate(self, *, chapter: Chapter, instruction: str) -> str:
+        return self._continuation_text(chapter, instruction)
+
+    def stream_generate(
+        self, *, chapter: Chapter, instruction: str
+    ) -> collections.abc.Iterator[str]:
+        for fragment in _split_fragments(self._continuation_text(chapter, instruction)):
+            if self.stream_fragment_delay > 0:
+                time.sleep(self.stream_fragment_delay)
+            yield fragment
 
     def normalize_outline(self, *, source_text: str, source_format: str) -> str:
         return json.dumps(_parse_outline(source_text), ensure_ascii=False)
@@ -292,6 +348,64 @@ class CreationService:
             content=proposed_canon,
             source_revision=chapter.revision,
         )
+
+    def stream_candidate(
+        self, chapter_id: str, instruction: str
+    ) -> collections.abc.Iterator[dict[str, Any]]:
+        """Stream a single candidate as a sequence of events.
+
+        Emits ``{"event": "token", "text": ...}`` events while generating and
+        exactly one terminal event: ``{"event": "done", "candidate": {...}}``
+        (the candidate is persisted only here, at the very end) or
+        ``{"event": "error", "code": ..., "message": ...}`` on a model
+        failure. The chapter must exist; callers are expected to have
+        validated that before iterating (the API does, so a missing chapter
+        surfaces as 404 and not as a broken stream).
+
+        Canon stays untouched: a client that disconnects before ``done``
+        aborts the generator and no candidate row is ever created.
+        """
+        chapter = self.repository.get_chapter(chapter_id)
+        request_instruction = self._resolve_instruction(chapter, instruction)
+        fragments: list[str] = []
+        try:
+            for fragment in self.model_adapter.stream_generate(
+                chapter=chapter, instruction=request_instruction
+            ):
+                fragments.append(fragment)
+                yield {"event": "token", "text": fragment}
+        except (
+            adapters.ModelConfigurationError,
+            adapters.ModelRequestError,
+            BatchModelRequestError,
+        ) as error:
+            code = (
+                "model_configuration"
+                if isinstance(error, adapters.ModelConfigurationError)
+                else "model_unavailable"
+            )
+            yield {
+                "event": "error",
+                "code": code,
+                "message": "模型生成中断，请稍后重试或检查配置。",
+            }
+            return
+        content = "".join(fragments)
+        if not content.strip():
+            yield {
+                "event": "error",
+                "code": "empty_output",
+                "message": "模型没有返回任何内容。",
+            }
+            return
+        proposed_canon = f"{chapter.canon_text}{content}"
+        candidate = self.repository.create_candidate(
+            chapter_id=chapter.id,
+            instruction=request_instruction,
+            content=proposed_canon,
+            source_revision=chapter.revision,
+        )
+        yield {"event": "done", "candidate": asdict(candidate)}
 
     def generate_candidates_batch(
         self, chapter_id: str, instruction: str, count: int
