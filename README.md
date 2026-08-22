@@ -90,6 +90,21 @@ powershell -ExecutionPolicy Bypass -File scripts/doctor.ps1 -Json    # 只向 st
 powershell -ExecutionPolicy Bypass -File scripts/stop-dev.ps1
 ```
 
+### 通过 Agent Vault 安全启动真实模型
+
+如果已经在本机安装并解锁 Agent Vault Gateway，可以让保险柜把模型配置只注入工作台进程；API Key 不会写入本仓库、SQLite、浏览器存储或启动日志。
+
+1. 在 Agent Vault 中注册本仓库的绝对路径。
+2. 在该项目下保存 `NOVEL_WORKBENCH_OPENAI_BASE_URL`、`NOVEL_WORKBENCH_OPENAI_MODEL`、`NOVEL_WORKBENCH_OPENAI_API_KEY` 三个 alias。
+3. 为本项目批准这些 alias 的 brokered use（代取使用）权限。
+4. 运行：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/start-with-vault.ps1
+```
+
+如果 `agent-vault.exe` 不在 `PATH`，使用 `-AgentVaultCliPath` 指定其绝对路径。需要不同 alias 名时可传入 `-BaseUrlAlias`、`-ModelAlias`、`-ApiKeyAlias`。保险柜锁定、项目未注册、alias 缺失或授权未通过时，脚本会停止并给出提示，不会退回到假模型。
+
 默认数据库位于 `data/workbench.db`，已被 Git 忽略。模型供应商配置与密钥不会写入数据库；默认使用无需密钥的 `deterministic-local` 适配器。若要启用真实模型，将 `NOVEL_WORKBENCH_MODEL_PROVIDER=openai-compatible` 并设置 `NOVEL_WORKBENCH_OPENAI_BASE_URL`、`NOVEL_WORKBENCH_OPENAI_MODEL`、`NOVEL_WORKBENCH_OPENAI_API_KEY`（密钥仅从进程环境注入，勿提交到仓库或写入数据库/日志）；缺配置会明确失败而不会静默降级。
 
 真实适配器的健壮性与成本约束：

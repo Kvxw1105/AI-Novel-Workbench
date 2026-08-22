@@ -14,6 +14,7 @@ import type {
   NarrativeStateSnapshot,
   Project,
   ProjectCreate,
+  Readiness,
   StateAcceptResult,
   StateCandidate,
 } from './types'
@@ -68,6 +69,7 @@ export function createApiClient(
 
   return {
     health: () => request<Health>('/api/health'),
+    readiness: () => request<Readiness>('/api/readiness'),
     listProjects: () => request<Project[]>('/api/projects'),
     getProject: (projectId: string) =>
       request<Project>(`/api/projects/${projectId}`),
