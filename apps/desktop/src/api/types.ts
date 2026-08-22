@@ -244,3 +244,66 @@ export type BlueprintAcceptResult = {
   candidate: BlueprintCandidate
 }
 
+/* ----------------------------------------------------------------------- */
+/* Automatic director step                                                  */
+/* ----------------------------------------------------------------------- */
+
+/** Single-chapter automatic-director intent. ``rules`` and ``auto`` run the
+ *  same deterministic acceptance pipeline server-side; the value is only
+ *  recorded for auditing. ``auto`` stays scoped to one chapter step. */
+export type DirectorMode = 'rules' | 'auto'
+
+export type DirectorStepRequest = {
+  mode: DirectorMode
+  instruction: string
+  /** How many candidates to generate; the step refuses when this exceeds
+   *  ``max_provider_calls`` (before any provider call). */
+  candidate_count: number
+  min_overall_score: number
+  /** Model-call budget; the frontend always sends candidate_count. */
+  max_provider_calls: number
+  reject_on_warn: boolean
+}
+
+export type DirectorStepStatus = 'committed' | 'paused'
+
+/** Audit evidence for one candidate of a director step: identity, batch
+ *  position, expanded metrics payload, the scores that fed the decision and
+ *  the exact rejection codes that made it ineligible (empty when eligible). */
+export type DirectorCandidateEvidence = {
+  candidate: Candidate
+  index_in_batch: number | null
+  metrics: CandidateMetrics | null
+  overall_score: number | null
+  dimension_statuses: Record<string, string>
+  fail_dimensions: string[]
+  warn_dimensions: string[]
+  rejection_codes: string[]
+  eligible: boolean
+}
+
+/** One automatic-director step outcome. ``accept`` is present exactly when
+ *  ``status === 'committed'``; ``state`` carries the auto-applied narrative
+ *  state when the commit's state candidate was applied successfully. */
+export type DirectorStepResult = {
+  status: DirectorStepStatus
+  reason: {
+    code: string
+    detail: string
+  }
+  chapter_id: string
+  mode: DirectorMode
+  batch_id: string | null
+  source_revision: number | null
+  requested_count: number
+  calls_made: number
+  provider_name: string | null
+  min_overall_score: number
+  max_provider_calls: number
+  reject_on_warn: boolean
+  selected_candidate_id: string | null
+  candidate_evidence: DirectorCandidateEvidence[]
+  accept: AcceptResult | null
+  state: AppliedState | null
+}
+

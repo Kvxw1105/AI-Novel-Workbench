@@ -10,6 +10,8 @@ import type {
   CandidateListItem,
   Chapter,
   ChapterUpdate,
+  DirectorStepRequest,
+  DirectorStepResult,
   Health,
   NarrativeStateSnapshot,
   Project,
@@ -146,6 +148,11 @@ export function createApiClient(
       }),
     getAppliedState: (projectId: string) =>
       request<AppliedState>(`/api/projects/${projectId}/applied-state`),
+    runDirectorStep: (chapterId: string, payload: DirectorStepRequest) =>
+      request<DirectorStepResult>(`/api/chapters/${chapterId}/director-step`, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
   }
 }
 

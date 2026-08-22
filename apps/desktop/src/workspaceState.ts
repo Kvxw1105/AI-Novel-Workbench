@@ -1,3 +1,4 @@
+import { pausedStepToCandidateBatch } from './director'
 import type {
   AcceptResult,
   AppliedState,
@@ -7,6 +8,7 @@ import type {
   Candidate,
   CandidateBatch,
   Chapter,
+  DirectorStepResult,
   NarrativeState,
   NarrativeStateSnapshot,
   Project,
@@ -39,6 +41,11 @@ export type WorkspaceState = {
   stateCandidates: StateCandidate[]
   appliedState: AppliedState | null
   stateBusy: boolean
+  /** True while an automatic-director step (rules/auto) is in flight; the
+   *  run button is disabled while it is set, so a step never fires twice. */
+  directorBusy: boolean
+  /** Most recent director-step outcome for the current chapter (audit view). */
+  directorResult: DirectorStepResult | null
   error: string | null
 }
 
@@ -75,6 +82,10 @@ export type WorkspaceAction =
   | { type: 'stateApplied'; projectId: string; result: StateAcceptResult }
   | { type: 'stateRejected'; projectId: string; candidateId: string }
   | { type: 'stateCandidateCreated'; projectId: string; candidate: StateCandidate }
+  | { type: 'directorStepStarted'; chapterId: string }
+  | { type: 'directorStepCommitted'; chapterId: string; result: DirectorStepResult }
+  | { type: 'directorStepPaused'; chapterId: string; result: DirectorStepResult }
+  | { type: 'directorStepFailed'; chapterId: string; message: string }
   | { type: 'failed'; message: string }
   | { type: 'errorCleared' }
 
@@ -100,6 +111,8 @@ export const initialWorkspaceState: WorkspaceState = {
   stateCandidates: [],
   appliedState: null,
   stateBusy: false,
+  directorBusy: false,
+  directorResult: null,
   error: null,
 }
 
@@ -221,6 +234,8 @@ export function workspaceReducer(
         stateCandidates: [],
         appliedState: null,
         stateBusy: false,
+        directorBusy: false,
+        directorResult: null,
         error: null,
       }
     }
@@ -238,6 +253,7 @@ export function workspaceReducer(
         pendingCandidate: null,
         candidateBatch: null,
         selectedCandidateId: null,
+        directorResult: null,
         error: null,
       }
     }
@@ -264,6 +280,10 @@ export function workspaceReducer(
         pendingCandidate: null,
         candidateBatch: null,
         selectedCandidateId: null,
+        // The previous chapter's audit card must not follow into the new one;
+        // directorBusy is intentionally preserved so a still-in-flight step
+        // keeps blocking a concurrent second step.
+        directorResult: null,
         error: null,
       }
     }
@@ -528,6 +548,108 @@ export function workspaceReducer(
         error: null,
       }
     }
+    case 'directorStepStarted': {
+      // A step fired for a chapter the user has since left owns no state here;
+      // its result is gated by the same chapter check below.
+      if (action.chapterId !== state.activeChapterId) return state
+      return { ...state, directorBusy: true, error: null }
+    }
+    case 'directorStepPaused': {
+      // A paused step for a chapter the user has since left must not paint its
+      // evidence batch or audit trail onto the current chapter.
+      if (action.chapterId !== state.activeChapterId) {
+        return { ...state, directorBusy: false, error: null }
+      }
+      // Rebuild the candidate review from the audit evidence: the candidates
+      // are still pending server-side, so the user can pick one and commit it
+      // manually — the pause hand-off degrades into the manual flow.
+      return {
+        ...state,
+        candidateBatch: pausedStepToCandidateBatch(action.result),
+        selectedCandidateId: null,
+        directorBusy: false,
+        directorResult: action.result,
+        error: null,
+      }
+    }
+    case 'directorStepCommitted': {
+      const accept = action.result.accept
+      if (!accept) {
+        // Defensive: an accept payload is part of the committed contract;
+        // without one there is nothing to apply — just release the lock.
+        return { ...state, directorBusy: false, error: null }
+      }
+      const ownerId = accept.chapter.project_id
+      const onActiveProject = state.activeProject?.id === ownerId
+      const onActiveChapter = accept.chapter.id === state.activeChapterId
+      // The backend auto-applies the narrative state whenever result.state is
+      // present; a candidate already applied server-side must never re-surface
+      // as pending. Only when the auto-apply was skipped (state == null) does
+      // the pending state candidate need a manual hand-off — and only in the
+      // project that owns the accept.
+      const stateCandidate = accept.state_candidate
+        && action.result.state == null
+        && onActiveProject
+        ? accept.state_candidate
+        : null
+      const stateCandidates = stateCandidate
+        ? prependStateCandidate(state.stateCandidates, stateCandidate)
+        : state.stateCandidates
+      if (onActiveProject && state.activeProject) {
+        // The owner project is what the user is viewing: the chapter must be
+        // refreshed there no matter which chapter it belongs to.
+        const project = withChapter(state.activeProject, accept.chapter)
+        if (onActiveChapter) {
+          // The active chapter of the active project — the full apply.
+          return {
+            ...state,
+            activeProject: project,
+            projects: replaceProject(state.projects, project),
+            draftText: accept.chapter.canon_text,
+            dirty: false,
+            // The whole batch was consumed by the single automatic accept.
+            candidateBatch: null,
+            selectedCandidateId: null,
+            lastStateSnapshot: accept.state_snapshot,
+            appliedState: action.result.state ?? state.appliedState,
+            stateCandidates,
+            directorBusy: false,
+            directorResult: action.result,
+            error: null,
+          }
+        }
+        // Same project, but the user has since switched to another chapter:
+        // refresh the winner chapter in the active project without touching
+        // the current draft, candidate batch or audit trail.
+        return {
+          ...state,
+          activeProject: project,
+          projects: replaceProject(state.projects, project),
+          stateCandidates,
+          directorBusy: false,
+          error: null,
+        }
+      }
+      // The owner is a different project (or none is open): update the owning
+      // project in the library only — never the current view's chapter, state
+      // candidates, applied state or audit trail.
+      return {
+        ...state,
+        projects: state.projects.map(project =>
+          project.id === ownerId ? withChapter(project, accept.chapter) : project,
+        ),
+        directorBusy: false,
+        error: null,
+      }
+    }
+    case 'directorStepFailed': {
+      // A failure for a chapter the user has since left only releases the
+      // lock — the error belonged to that step, not the current view.
+      if (action.chapterId !== state.activeChapterId) {
+        return { ...state, directorBusy: false }
+      }
+      return { ...state, directorBusy: false, error: action.message }
+    }
     case 'failed':
       return {
         ...state,
@@ -537,6 +659,7 @@ export function workspaceReducer(
         accepting: false,
         blueprintBusy: false,
         stateBusy: false,
+        directorBusy: false,
         error: action.message,
       }
     case 'errorCleared':

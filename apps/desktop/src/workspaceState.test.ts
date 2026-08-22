@@ -9,6 +9,7 @@ import type {
   Candidate,
   CandidateBatch,
   Chapter,
+  DirectorStepResult,
   GeneratorCandidate,
   NarrativeState,
   Project,
@@ -1663,5 +1664,519 @@ describe('chapter switch', () => {
     expect(saveCalled).toBe(false)
     expect(result).toBe(true)
     expect(dispatched.some(action => action.type === 'chapterSelected')).toBe(true)
+  })
+})
+
+
+describe('automatic director step', () => {
+  const narrativeState: NarrativeState = {
+    characters: [{ name: '沈砚', knowledge: '负责接收记忆的调查员。' }],
+    world_facts: ['记忆无法伪造'],
+    plot_threads: ['调查船的失踪'],
+    foreshadows: ['预感风暴将至'],
+  }
+
+  const metrics = {
+    evaluator_version: '1.0.0',
+    is_heuristic: true,
+    disclaimer: '启发式机械质量评价，不构成文学判断。',
+    overall_score: 0.6,
+    dimensions: [],
+    issues: [],
+    sampled: false,
+    sampled_input_chars: 0,
+    evaluated_at: '2026-08-10T00:03:01Z',
+  }
+
+  function openProject(): WorkspaceState {
+    return workspaceReducer(initialWorkspaceState, {
+      type: 'projectSelected',
+      project,
+    })
+  }
+
+  const pausedResult: DirectorStepResult = {
+    status: 'paused',
+    reason: { code: 'no_eligible_candidate', detail: '无合格候选（below_threshold×2），候选已保留为 pending，Canon 未改动。' },
+    chapter_id: 'chapter-1',
+    mode: 'rules',
+    batch_id: 'batch-director-p1',
+    source_revision: 2,
+    requested_count: 2,
+    calls_made: 2,
+    provider_name: 'deterministic-local',
+    min_overall_score: 0.7,
+    max_provider_calls: 2,
+    reject_on_warn: true,
+    selected_candidate_id: null,
+    candidate_evidence: [
+      {
+        candidate: { ...candidate, id: 'candidate-d0' },
+        index_in_batch: 0,
+        metrics: { ...metrics, overall_score: 0.55 },
+        overall_score: 0.55,
+        dimension_statuses: { length: 'pass', continuity: 'warn' },
+        fail_dimensions: [],
+        warn_dimensions: ['continuity'],
+        rejection_codes: ['below_threshold'],
+        eligible: false,
+      },
+      {
+        candidate: { ...candidate, id: 'candidate-d1' },
+        index_in_batch: 1,
+        metrics: { ...metrics, overall_score: 0.6 },
+        overall_score: 0.6,
+        dimension_statuses: { length: 'pass', continuity: 'fail' },
+        fail_dimensions: ['continuity'],
+        warn_dimensions: [],
+        rejection_codes: ['dimension_fail', 'below_threshold'],
+        eligible: false,
+      },
+    ],
+    accept: null,
+    state: null,
+  }
+
+  const committedResult: DirectorStepResult = {
+    status: 'committed',
+    reason: { code: 'winner_selected', detail: '从 2 个合格候选中选出得分最高者（overall 0.950）。' },
+    chapter_id: 'chapter-1',
+    mode: 'auto',
+    batch_id: 'batch-director-1',
+    source_revision: 2,
+    requested_count: 2,
+    calls_made: 2,
+    provider_name: 'deterministic-local',
+    min_overall_score: 0.6,
+    max_provider_calls: 2,
+    reject_on_warn: false,
+    selected_candidate_id: 'candidate-d1',
+    candidate_evidence: [
+      { ...pausedResult.candidate_evidence[0], overall_score: 0.8, rejection_codes: [], eligible: true, fail_dimensions: [], warn_dimensions: [] },
+      { ...pausedResult.candidate_evidence[1], overall_score: 0.95, rejection_codes: [], eligible: true, fail_dimensions: [], warn_dimensions: [] },
+    ],
+    accept: {
+      chapter: { ...project.chapters[0], canon_text: '作者正文\n\n雾里的广播再次响起。', revision: 3 },
+      candidate: { ...candidate, id: 'candidate-d1', status: 'accepted', accepted_at: '2026-08-10T00:03:02Z' },
+      commit: {
+        id: 'commit-d1', chapter_id: 'chapter-1', candidate_id: 'candidate-d1',
+        chapter_revision: 3, rollback_text: '', committed_text: '作者正文\n\n雾里的广播再次响起。',
+        created_at: '2026-08-10T00:03:02Z',
+      },
+      state_snapshot: {
+        id: 'state-d1', project_id: 'project-1', chapter_id: 'chapter-1', chapter_revision: 3,
+        created_at: '2026-08-10T00:03:02Z',
+        state: { chapter_revision: 3, word_count: 11, active_characters: [], introduced_facts: ['广播再次响起'] },
+      },
+      state_candidate: {
+        id: 'state-candidate-d1', project_id: 'project-1', chapter_id: 'chapter-1',
+        chapter_revision: 3, source_commit_id: 'commit-d1', state: narrativeState,
+        status: 'pending', created_at: '2026-08-10T00:03:02Z', accepted_at: null,
+        canon_fingerprint: [['chapter-1', 3]],
+      },
+    },
+    state: {
+      id: 'applied-state-1', project_id: 'project-1', version: 1, state: narrativeState,
+      source_candidate_id: 'state-candidate-d1', source_chapter_id: 'chapter-1',
+      source_chapter_revision: 3, source_commit_id: 'commit-d1',
+      created_at: '2026-08-10T00:03:02Z', updated_at: '2026-08-10T00:03:02Z',
+      stale: false, canon_fingerprint: [['chapter-1', 3]],
+    },
+  }
+
+  it('flags a running step so duplicate requests are blocked', () => {
+    const started = workspaceReducer(openProject(), {
+      type: 'directorStepStarted',
+      chapterId: 'chapter-1',
+    })
+
+    expect(started.directorBusy).toBe(true)
+    expect(started.error).toBeNull()
+  })
+
+  it('does not paint a step started for a chapter the user has left', () => {
+    const onOtherChapter = workspaceReducer(openProject(), {
+      type: 'projectSelected',
+      project: { ...project, chapters: [{ ...project.chapters[0], id: 'chapter-2' }] },
+    })
+
+    const started = workspaceReducer(onOtherChapter, {
+      type: 'directorStepStarted',
+      chapterId: 'chapter-1',
+    })
+
+    expect(started.directorBusy).toBe(false)
+  })
+
+  it('turns a paused step into a reviewable candidate batch', () => {
+    const started = workspaceReducer(openProject(), {
+      type: 'directorStepStarted',
+      chapterId: 'chapter-1',
+    })
+    const paused = workspaceReducer(started, {
+      type: 'directorStepPaused',
+      chapterId: 'chapter-1',
+      result: pausedResult,
+    })
+
+    expect(paused.directorBusy).toBe(false)
+    expect(paused.directorResult?.status).toBe('paused')
+    expect(paused.directorResult?.reason.code).toBe('no_eligible_candidate')
+
+    const batch = paused.candidateBatch
+    expect(batch).not.toBeNull()
+    expect(batch?.batch_id).toBe('batch-director-p1')
+    expect(batch?.source_revision).toBe(2)
+    expect(batch?.calls_made).toBe(2)
+    expect(batch?.provider_name).toBe('deterministic-local')
+    // The pause reason becomes the batch warning so it shows on candidate cards.
+    expect(batch?.warnings).toEqual(['无合格候选（below_threshold×2），候选已保留为 pending，Canon 未改动。'])
+    expect(batch?.candidates.map(candidate => candidate.id)).toEqual(['candidate-d0', 'candidate-d1'])
+    expect(batch?.candidates[0].index_in_batch).toBe(0)
+    expect(batch?.candidates[0].metrics?.overall_score).toBe(0.55)
+    // The Canon text is untouched by a pause.
+    expect(paused.draftText).toBe('作者正文')
+    expect(paused.dirty).toBe(false)
+  })
+
+  it('ignores a paused step for a chapter the user has since left', () => {
+    const onOtherChapter = workspaceReducer(openProject(), {
+      type: 'projectSelected',
+      project: { ...project, chapters: [{ ...project.chapters[0], id: 'chapter-2' }] },
+    })
+    const started = workspaceReducer(onOtherChapter, {
+      type: 'directorStepStarted',
+      chapterId: 'chapter-1',
+    })
+    const paused = workspaceReducer(started, {
+      type: 'directorStepPaused',
+      chapterId: 'chapter-1',
+      result: pausedResult,
+    })
+
+    expect(paused.directorBusy).toBe(false)
+    expect(paused.candidateBatch).toBeNull()
+    expect(paused.directorResult).toBeNull()
+  })
+
+  it('commits the winner: Canon, snapshot, applied state and audit trail', () => {
+    const started = workspaceReducer(openProject(), {
+      type: 'directorStepStarted',
+      chapterId: 'chapter-1',
+    })
+    const committed = workspaceReducer(started, {
+      type: 'directorStepCommitted',
+      chapterId: 'chapter-1',
+      result: committedResult,
+    })
+
+    // The whole reviewable batch is consumed by the single auto-accept.
+    expect(committed.candidateBatch).toBeNull()
+    expect(committed.directorBusy).toBe(false)
+    expect(committed.directorResult?.status).toBe('committed')
+
+    // Canon advanced from the auto commit.
+    expect(committed.draftText).toBe('作者正文\n\n雾里的广播再次响起。')
+    expect(committed.dirty).toBe(false)
+    expect(committed.activeProject?.chapters[0].revision).toBe(3)
+    expect(committed.lastStateSnapshot?.id).toBe('state-d1')
+
+    // The backend auto-applied the narrative state, so the winner's state
+    // candidate must not re-surface as pending.
+    expect(committed.appliedState?.id).toBe('applied-state-1')
+    expect(committed.appliedState?.stale).toBe(false)
+    expect(committed.stateCandidates.map(candidate => candidate.id)).toEqual([])
+  })
+
+  it('falls back to the previous applied state when the auto-apply was skipped', () => {
+    const stateCandidate = committedResult.accept?.state_candidate
+    const lateCommitted: DirectorStepResult = {
+      ...committedResult,
+      state: null,
+    }
+    const selected = workspaceReducer(openProject(), {
+      type: 'stateCandidatesLoaded',
+      projectId: 'project-1',
+      candidates: stateCandidate ? [stateCandidate] : [],
+    })
+    const priorApplied = selected.appliedState
+    const result = workspaceReducer(selected, {
+      type: 'directorStepCommitted',
+      chapterId: 'chapter-1',
+      result: lateCommitted,
+    })
+
+    expect(result.appliedState).toEqual(priorApplied)
+    expect(result.directorResult?.state).toBeNull()
+    // With the auto-apply skipped (state == null) the pending state candidate
+    // is kept for a manual hand-off.
+    expect(result.stateCandidates.map(candidate => candidate.id)).toEqual(['state-candidate-d1'])
+  })
+
+  it('a failed step releases the in-flight director lock', () => {
+    const started = workspaceReducer(openProject(), {
+      type: 'directorStepStarted',
+      chapterId: 'chapter-1',
+    })
+    const failed = workspaceReducer(started, {
+      type: 'failed',
+      message: '本地服务请求失败（500）',
+    })
+
+    expect(failed.directorBusy).toBe(false)
+    expect(failed.error).toBe('本地服务请求失败（500）')
+  })
+
+  it('clears the audit trail when switching chapters', () => {
+    const committed = workspaceReducer(openProject(), {
+      type: 'directorStepCommitted',
+      chapterId: 'chapter-1',
+      result: committedResult,
+    })
+    const switched = workspaceReducer(committed, {
+      type: 'chapterSelected',
+      chapterId: 'chapter-1',
+    })
+
+    expect(switched.directorResult).toBeNull()
+  })
+
+  it('clears the audit trail when creating the next chapter, keeping the in-flight lock', () => {
+    const committed = workspaceReducer(openProject(), {
+      type: 'directorStepCommitted',
+      chapterId: 'chapter-1',
+      result: committedResult,
+    })
+    expect(committed.directorResult).not.toBeNull()
+    // A second step is already in flight when the author creates the next
+    // chapter; the audit from the previous step is still on screen.
+    const started = workspaceReducer(committed, {
+      type: 'directorStepStarted',
+      chapterId: 'chapter-1',
+    })
+    expect(started.directorBusy).toBe(true)
+
+    const created = workspaceReducer(started, {
+      type: 'chapterCreated',
+      chapter: {
+        id: 'chapter-2',
+        project_id: 'project-1',
+        number: 2,
+        title: '未命名章节',
+        canon_text: '',
+        revision: 0,
+        created_at: '2026-08-10T00:20:00Z',
+        updated_at: '2026-08-10T00:20:00Z',
+      },
+    })
+
+    // The previous chapter's audit card must not follow into the new chapter.
+    expect(created.directorResult).toBeNull()
+    // The lock survives: the in-flight step still blocks a concurrent second
+    // step even though the view has moved to a brand-new chapter.
+    expect(created.directorBusy).toBe(true)
+    expect(created.activeChapterId).toBe('chapter-2')
+  })
+
+  const secondChapter = {
+    id: 'chapter-2',
+    project_id: 'project-1',
+    number: 2,
+    title: '第二封信',
+    canon_text: '第二章正文',
+    revision: 1,
+    created_at: '2026-08-10T00:00:00Z',
+    updated_at: '2026-08-10T00:00:00Z',
+  }
+  const twoChapterProject: Project = {
+    ...project,
+    chapters: [project.chapters[0], secondChapter],
+  }
+  const otherProject: Project = {
+    id: 'project-2',
+    title: '另一种回声',
+    premise: '另一艘船的应答',
+    genre: '科幻',
+    created_at: '2026-08-10T00:00:00Z',
+    updated_at: '2026-08-10T00:00:00Z',
+    chapters: [{
+      id: 'chapter-x1',
+      project_id: 'project-2',
+      number: 1,
+      title: '先导管',
+      canon_text: '另一部正文',
+      revision: 2,
+      created_at: '2026-08-10T00:00:00Z',
+      updated_at: '2026-08-10T00:00:00Z',
+    }],
+  }
+  const batchFixture: CandidateBatch = {
+    chapter_id: 'chapter-2',
+    batch_id: 'batch-manual-2',
+    source_revision: 1,
+    requested_count: 2,
+    calls_made: 2,
+    provider_name: 'deterministic-local',
+    batch_fingerprint: '',
+    warnings: [],
+    candidates: [{
+      ...candidate,
+      id: 'candidate-2',
+      chapter_id: 'chapter-2',
+      content: '第二章候选。',
+      index_in_batch: 0,
+      metrics: { ...metrics, overall_score: 0.7 },
+    }],
+  }
+
+  it('late commit for a sibling chapter refreshes it without touching the current view', () => {
+    const onTwoChapters = workspaceReducer(openProject(), {
+      type: 'projectSelected',
+      project: twoChapterProject,
+    })
+    // The user has since moved to chapter-2 and is mid-review there.
+    const planted = workspaceReducer(onTwoChapters, {
+      type: 'chapterSelected',
+      chapterId: 'chapter-2',
+    })
+    const started = workspaceReducer(planted, {
+      type: 'candidateBatchStarted',
+      chapterId: 'chapter-2',
+      epoch: 7,
+    })
+    const withBatch = workspaceReducer(started, {
+      type: 'candidateBatchGenerated',
+      chapterId: 'chapter-2',
+      batch: batchFixture,
+      epoch: 7,
+    })
+
+    const late = workspaceReducer(withBatch, {
+      type: 'directorStepCommitted',
+      chapterId: 'chapter-1',
+      result: committedResult,
+    })
+
+    // The owner project is the one being viewed, so its chapter-1 refreshed…
+    expect(late.activeProject?.chapters.find(item => item.id === 'chapter-1')?.revision).toBe(3)
+    expect(late.activeProject?.chapters.find(item => item.id === 'chapter-1')?.canon_text)
+      .toBe('作者正文\n\n雾里的广播再次响起。')
+    expect(late.projects.find(item => item.id === 'project-1')?.chapters[0].revision).toBe(3)
+    // …while the current draft, candidate batch and audit trail are untouched.
+    expect(late.activeChapterId).toBe('chapter-2')
+    expect(late.draftText).toBe('第二章正文')
+    expect(late.candidateBatch).toBe(batchFixture)
+    expect(late.directorResult).toBeNull()
+    // Auto-applied state is present, so nothing becomes pending.
+    expect(late.stateCandidates).toEqual([])
+    expect(late.directorBusy).toBe(false)
+  })
+
+  it('late commit for another project updates the owning project only', () => {
+    const crossProjectResult: DirectorStepResult = {
+      ...committedResult,
+      chapter_id: 'chapter-x1',
+      accept: {
+        ...committedResult.accept!,
+        chapter: {
+          ...committedResult.accept!.chapter,
+          id: 'chapter-x1',
+          project_id: 'project-2',
+          canon_text: '另一部正文\n\n新信号开始传输。',
+          revision: 3,
+        },
+        state_snapshot: {
+          ...committedResult.accept!.state_snapshot,
+          project_id: 'project-2',
+          chapter_id: 'chapter-x1',
+        },
+        state_candidate: {
+          ...committedResult.accept!.state_candidate!,
+          project_id: 'project-2',
+          chapter_id: 'chapter-x1',
+          canon_fingerprint: [['chapter-x1', 3]],
+        },
+      },
+      // Auto-apply skipped: the pending candidate belongs to project-2, but
+      // that project is not active here, so nothing may surface in this view.
+      state: null,
+    }
+    const twoProjects = workspaceReducer(
+      workspaceReducer(initialWorkspaceState, {
+        type: 'projectSelected',
+        project: otherProject,
+      }),
+      { type: 'projectSelected', project },
+    )
+    // The current (active) project has its own paused hand-off in progress.
+    const paused = workspaceReducer(twoProjects, {
+      type: 'directorStepPaused',
+      chapterId: 'chapter-1',
+      result: pausedResult,
+    })
+
+    const late = workspaceReducer(paused, {
+      type: 'directorStepCommitted',
+      chapterId: 'chapter-1',
+      result: crossProjectResult,
+    })
+
+    // The owning project in the library got the winner chapter.
+    const owner = late.projects.find(item => item.id === 'project-2')
+    expect(owner?.chapters[0].revision).toBe(3)
+    expect(owner?.chapters[0].canon_text).toBe('另一部正文\n\n新信号开始传输。')
+    // The active project's chapter is untouched…
+    expect(late.projects.find(item => item.id === 'project-1')?.chapters[0].revision).toBe(2)
+    expect(late.activeProject).toBe(paused.activeProject)
+    // …and the current pause hand-off, state candidates, applied state and
+    // audit trail are never polluted by the foreign commit.
+    expect(late.candidateBatch).toBe(paused.candidateBatch)
+    expect(late.stateCandidates).toBe(paused.stateCandidates)
+    expect(late.appliedState).toBe(paused.appliedState)
+    expect(late.directorResult?.status).toBe('paused')
+    expect(late.directorResult).toBe(paused.directorResult)
+    expect(late.directorBusy).toBe(false)
+  })
+
+  it('paints a director failure only for the chapter that owns the step', () => {
+    const started = workspaceReducer(openProject(), {
+      type: 'directorStepStarted',
+      chapterId: 'chapter-1',
+    })
+    const failed = workspaceReducer(started, {
+      type: 'directorStepFailed',
+      chapterId: 'chapter-1',
+      message: '本地服务请求失败（500）',
+    })
+
+    expect(failed.directorBusy).toBe(false)
+    expect(failed.error).toBe('本地服务请求失败（500）')
+  })
+
+  it('a late director failure only releases the lock without painting the error', () => {
+    const onTwoChapters = workspaceReducer(openProject(), {
+      type: 'projectSelected',
+      project: twoChapterProject,
+    })
+    // Step fired for chapter-1, then the user moved on to chapter-2; the
+    // in-flight lock survives the chapter switch.
+    const started = workspaceReducer(onTwoChapters, {
+      type: 'directorStepStarted',
+      chapterId: 'chapter-1',
+    })
+    const onChapterTwo = workspaceReducer(started, {
+      type: 'chapterSelected',
+      chapterId: 'chapter-2',
+    })
+
+    const late = workspaceReducer(onChapterTwo, {
+      type: 'directorStepFailed',
+      chapterId: 'chapter-1',
+      message: '本地服务请求失败（500）',
+    })
+
+    expect(late.directorBusy).toBe(false)
+    expect(late.error).toBeNull()
+    expect(late.directorResult).toBeNull()
   })
 })
