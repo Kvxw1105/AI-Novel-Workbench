@@ -100,6 +100,24 @@ const appliedState = {
 
 
 describe('local creation API client', () => {
+  it('reads the safe provider readiness contract', async () => {
+    const readiness = {
+      status: 'ready' as const,
+      model: { provider: 'openai-compatible', configured: true, config_required: true },
+      checks: { database: 'ok' as const, model_config: 'ok' as const },
+    }
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(readiness), { status: 200 }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    await expect(client.readiness()).resolves.toEqual(readiness)
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://127.0.0.1:8765/api/readiness',
+      expect.objectContaining({ headers: expect.any(Headers) }),
+    )
+  })
+
   it('creates a project through the sidecar contract', async () => {
     const fetcher = vi.fn().mockResolvedValue(
       new Response(JSON.stringify(project), { status: 201 }),

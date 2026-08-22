@@ -181,6 +181,19 @@ export type Health = {
   model_provider: string
 }
 
+export type Readiness = {
+  status: 'ready' | 'not_ready'
+  model: {
+    provider: string
+    configured: boolean
+    config_required: boolean
+  }
+  checks: {
+    database: 'ok' | 'fail'
+    model_config: 'ok' | 'missing_config'
+  }
+}
+
 export type BlueprintSourceFormat = 'markdown' | 'plain_text'
 
 export type BlueprintCharacter = {

@@ -8,7 +8,7 @@ import {
 
 import { ApiError, apiClient } from './api/client'
 import type {
-  AppliedState, Blueprint, CandidateBatch, Chapter, Project, ProjectCreate, StateCandidate,
+  AppliedState, Blueprint, CandidateBatch, Chapter, Project, ProjectCreate, Readiness, StateCandidate,
 } from './api/types'
 import {
   createNextChapterFlow,
@@ -55,6 +55,7 @@ function App() {
   const [blueprintOpen, setBlueprintOpen] = useState(false)
   const [stateOpen, setStateOpen] = useState(false)
   const [creating, setCreating] = useState(false)
+  const [readiness, setReadiness] = useState<Readiness | null>(null)
   const [state, dispatch] = useReducer(workspaceReducer, initialWorkspaceState)
   const [batchCount, setBatchCount] = useState<2 | 3>(2)
   // Monotonic epoch handed to the reducer so a late response of an older
@@ -76,7 +77,10 @@ function App() {
     }
   }, [])
 
-  useEffect(() => { void loadProjects() }, [loadProjects])
+  useEffect(() => {
+    void loadProjects()
+    void apiClient.readiness().then(setReadiness).catch(() => setReadiness(null))
+  }, [loadProjects])
 
   const playTile = useCallback(() => {
     if (!sound) return
@@ -305,6 +309,7 @@ pendingStateCandidate={pendingStateCandidate}
         onOpenBlueprint={() => setBlueprintOpen(true)}
         onOpenState={() => setStateOpen(true)}
         appliedBlueprint={state.appliedBlueprint}
+        readiness={readiness}
         onSwitchChapter={(chapterId) => void switchChapter(chapterId)}
         onCreateChapter={() => void createNextChapter()}
         onBack={() => { setView('library'); setBlueprintOpen(false); setStateOpen(false) }}
@@ -314,6 +319,7 @@ pendingStateCandidate={pendingStateCandidate}
       <NewBookDialog
         creating={creating}
         error={state.error}
+        providerName={readiness?.model.provider ?? '状态未知'}
         onClose={() => setNewBookOpen(false)}
         onCreate={createProject}
       />
@@ -434,6 +440,7 @@ pendingStateCandidate: StateCandidate | null
   batchCount: 2 | 3
   setBatchCount: (value: 2 | 3) => void
   appliedBlueprint: Blueprint | null
+  readiness: Readiness | null
   lastState: { chapter_revision: number; state: { word_count: number; introduced_facts: string[] } } | null
   error: string | null
   onGenerate: () => void
@@ -457,6 +464,9 @@ function Workspace(props: WorkspaceProps) {
     ? selectedCandidate.content.slice(props.chapter.canon_text.length).trim() || selectedCandidate.content
     : ''
   const saveLabel = props.saving ? '保存中…' : props.dirty ? '等待保存' : `已保存 · r${props.chapter.revision}`
+  const providerLabel = props.readiness
+    ? `${props.readiness.model.provider}${props.readiness.status === 'ready' ? ' · 已就绪' : ' · 配置未就绪'}`
+    : '模型状态未知'
   return <section className="workspace">
     <header className="workspace-header"><div className="workspace-title"><button className="icon-button" onClick={props.onBack} aria-label="返回作品库"><ArrowLeft size={17} /></button><Brand /><span className="divider" /><div><b>{props.project.title}</b><small>第 {props.chapter.number} 章 · {props.chapter.title}</small></div></div><div className="workspace-tools"><span className={`save-state ${props.dirty ? 'dirty' : ''}`}><i />{saveLabel}</span><ThemeMenu theme={props.theme} setTheme={props.setTheme} /><button className={`ghost-button ${props.sound ? 'active' : ''}`} onClick={() => props.setSound(!props.sound)}>{props.sound ? <Volume2 size={15} /> : <VolumeX size={15} />}玉牌轻碰</button><button className={`focus-button ${props.immersive ? 'active' : ''}`} onClick={() => props.setImmersive(!props.immersive)}><Focus size={16} />{props.immersive ? '退出沉浸' : '沉浸模式'}</button></div></header>
     <div className={`workspace-body ${props.leftOpen ? '' : 'left-closed'} ${props.rightOpen ? '' : 'right-closed'}`}>
@@ -464,7 +474,7 @@ function Workspace(props: WorkspaceProps) {
       {!props.leftOpen && <button className="rail-toggle left" onClick={() => props.setLeftOpen(true)} aria-label="展开左栏"><Menu size={16} /></button>}
       <article className="manuscript-area"><div className="paper"><div className="chapter-kicker">{props.project.genre || '未定类型'} · CANON</div><input className="chapter-title" value={`第${props.chapter.number}章　${props.chapter.title}`} readOnly aria-label="章节标题" /><div className="chapter-rule"><span /><i>{props.chapter.number}</i><span /></div><textarea value={props.draftText} onChange={event => props.onDraftChange(event.target.value)} spellCheck={false} aria-label="正文编辑器" placeholder="从这里写下第一句话……" /><div className="paper-footer"><span>{props.draftText.replace(/\s/g, '').length} 字</span><span>SQLite revision {props.chapter.revision}</span></div></div>{props.generating && <div className="stream-indicator"><span className="stream-orb" /><div><b>AI 正在生成候选</b><small>Canon 保持不变 · 正在读取当前章节上下文</small></div></div>}</article>
       {!props.rightOpen && <button className="rail-toggle right" onClick={() => props.setRightOpen(true)} aria-label="展开右栏"><Bot size={16} /></button>}
-      <aside className="right-sidebar"><div className="inspector-title"><div><span className="agent-mark"><Bot size={16} /></span><span><b>AI 创作副驾</b><small>{props.generating ? '正在生成候选…' : props.candidateBatch ? '候选等待审阅' : '本地模型已就绪'}</small></span></div><button className="icon-button" onClick={() => props.setRightOpen(false)}><X size={16} /></button></div>
+      <aside className="right-sidebar"><div className="inspector-title"><div><span className="agent-mark"><Bot size={16} /></span><span><b>AI 创作副驾</b><small>{props.generating ? '正在生成候选…' : props.candidateBatch ? '候选等待审阅' : providerLabel}</small></span></div><button className="icon-button" onClick={() => props.setRightOpen(false)}><X size={16} /></button></div>
         {props.error && <div className="inspector-error"><AlertCircle size={14} />{props.error}</div>}
 <div className="context-card"><div><span>CONTEXT PACK</span><small>revision {props.chapter.revision}</small></div><div className="context-tags"><i>{props.project.genre || '类型待定'}</i><i>第 {props.chapter.number} 章</i><i>{props.draftText.replace(/\s/g, '').length} 字 Canon</i><i>本地 SQLite</i>{props.appliedBlueprint && <i className="blueprint-badge">蓝图 v{props.appliedBlueprint.revision}</i>}{props.appliedState && (props.appliedState.stale ? <i className="state-badge-stale">状态已过期</i> : <i className="blueprint-badge">状态 v{props.appliedState.version}</i>)}</div></div>
         {batch && batch.candidates.length > 0 ? <div className="candidate-review"><div className="candidate-heading"><span>候选</span><small>{batch.candidates.length} 个待审 · 采纳将生成叙事状态候选</small></div><div className="candidate-grid">{batch.candidates.map(candidate => {
@@ -473,7 +483,7 @@ function Workspace(props: WorkspaceProps) {
           const metrics = candidate.metrics
           return <article key={candidate.id} className={`candidate-card ${selected ? 'selected' : ''}`} aria-label={`候选 ${candidate.index_in_batch + 1}/${batch.requested_count}`}><div className="candidate-card-head"><span>候选 {candidate.index_in_batch + 1}/{batch.requested_count}</span><small>基于 r{candidate.source_revision}</small></div>{metrics ? <div className="metrics-box"><small className="metrics-disclaimer">{metrics.disclaimer}</small><div className="metrics-chips">{metrics.dimensions.map(dimension => <span key={dimension.name} className={`metric-chip ${dimension.status}`}>{dimension.name} {dimension.score}（{metricStatusLabel[dimension.status]}）</span>)}</div><div className="issues-list"><b>主要问题</b>{metrics.issues.length > 0 ? metrics.issues.map(issue => <span key={issue}>· {issue}</span>) : <span>未发现明显机械问题</span>}</div></div> : <small className="metrics-disclaimer metrics-empty">无质量评价（评价器未运行）</small>}<p className="candidate-content">{addition}</p><div className="candidate-card-actions">{selected ? <button className="select-button selected" disabled aria-label={`候选 ${candidate.index_in_batch + 1} 已选择`}>已选择</button> : <button className="select-button" onClick={() => props.onSelectCandidate(candidate.id)} aria-label={`选择候选 ${candidate.index_in_batch + 1}`}>选择</button>}<button className="discard-button" onClick={() => props.onDiscardCandidate(candidate.id)} aria-label={`放弃候选 ${candidate.index_in_batch + 1}`}>放弃</button></div></article>
         })}</div><div className="candidate-actions"><button className="primary-button" disabled={!props.selectedCandidateId || props.accepting || props.dirty} onClick={props.onAccept}>{props.accepting ? <><LoaderCircle className="spin" size={15} />采纳中</> : <><GitCommitHorizontal size={15} />{props.dirty ? '等待正文保存' : '采纳所选为正文'}</>}</button></div><div className="batch-warnings"><span>已调用 {batch.calls_made} 次 · Provider: {batch.provider_name}</span>{batch.warnings.map(warning => <small key={warning}>· {warning}</small>)}</div></div> : <><div className="agent-section"><p>下一步建议</p><div className="suggestion"><span>01</span><div><b>推进未知威胁</b><small>让声音来源靠近，但暂不揭示实体。</small></div></div><div className="suggestion"><span>02</span><div><b>保持当前视角</b><small>候选继承现有正文与章节 revision。</small></div></div></div><div className="agent-section"><p>导演授权</p><div className="segmented">{([['manual','逐次审批'],['rules','规则审批'],['auto','全自动']] as const).map(([id, label]) => <button key={id} className={props.commitMode === id ? 'active' : ''} onClick={() => props.setCommitMode(id)}>{label}</button>)}</div><small className="mode-help">当前纵切强制保留“候选 → 采纳”边界；自动审批将在规则引擎接入后生效。</small></div></>}
-        <div className="agent-run"><div className="count-selector" aria-label="选择生成候选数量">{([2, 3] as const).map(count => <button key={count} className={props.batchCount === count ? 'active' : ''} onClick={() => props.setBatchCount(count)}>{count} 个</button>)}</div><button className="primary-button" disabled={props.generating || Boolean(batch)} onClick={props.onGenerate}>{props.generating ? <><LoaderCircle className="spin" size={16} />生成中</> : <><Play size={16} />生成 {props.batchCount} 个续写候选</>}</button><p className="cost-note">{batch ? `本次已调用 ${batch.provider_name} ${batch.calls_made} 次 · 无重试 · 具体费用按供应商计费` : `将真实调用 Provider ${props.batchCount} 次 · 无隐式重试 · 费用按配置计费`}</p><div className="model-badge"><i />deterministic-local · 可替换适配器</div></div>
+        <div className="agent-run"><div className="count-selector" aria-label="选择生成候选数量">{([2, 3] as const).map(count => <button key={count} className={props.batchCount === count ? 'active' : ''} onClick={() => props.setBatchCount(count)}>{count} 个</button>)}</div><button className="primary-button" disabled={props.generating || Boolean(batch)} onClick={props.onGenerate}>{props.generating ? <><LoaderCircle className="spin" size={16} />生成中</> : <><Play size={16} />生成 {props.batchCount} 个续写候选</>}</button><p className="cost-note">{batch ? `本次已调用 ${batch.provider_name} ${batch.calls_made} 次 · 无重试 · 具体费用按供应商计费` : `将真实调用 Provider ${props.batchCount} 次 · 无隐式重试 · 费用按配置计费`}</p><div className="model-badge"><i />{providerLabel}</div></div>
       </aside>
     </div>
     <footer className="state-diff"><div><GitCommitHorizontal size={16} /><span><b>State Diff</b><small>{selectedCandidate ? `候选 ${selectedCandidate.index_in_batch + 1} 已选中 · 尚未进入 Canon` : batch ? '候选尚未进入 Canon' : props.lastState ? `revision ${props.lastState.chapter_revision} 已提交` : '等待第一次 Commit'}</small></span></div><div className="diff-items">{selectedCandidate ? <span><i className="plus">+</i>{selectedAddition.replace(/\s/g, '').length} 字待审内容</span> : batch ? <span><i>~</i>{batch.candidates.length} 个候选中</span> : props.lastState ? <><span><i className="plus">+</i>{props.lastState.state.word_count} 字 Canon</span><span><i>~</i>{props.lastState.state.introduced_facts[0] || '状态已更新'}</span></> : <span>暂无状态变更</span>}</div>{selectedCandidate && <button disabled={props.accepting || props.dirty} onClick={props.onAccept}>审阅并 Commit</button>}</footer>
@@ -481,12 +491,12 @@ function Workspace(props: WorkspaceProps) {
 }
 
 
-function NewBookDialog({ creating, error, onClose, onCreate }: { creating: boolean; error: string | null; onClose: () => void; onCreate: (input: ProjectCreate) => Promise<void> }) {
+function NewBookDialog({ creating, error, providerName, onClose, onCreate }: { creating: boolean; error: string | null; providerName: string; onClose: () => void; onCreate: (input: ProjectCreate) => Promise<void> }) {
   const [title, setTitle] = useState('烬海回声')
   const [premise, setPremise] = useState('一艘失踪三年的科考船，突然开始向港口发送只属于一名调查员的私人记忆。')
   const [genre, setGenre] = useState('近未来悬疑')
   const submit = () => { if (title.trim()) void onCreate({ title: title.trim(), premise: premise.trim(), genre }) }
-  return <div className="modal-backdrop" onMouseDown={event => event.target === event.currentTarget && onClose()}><div className="new-book-dialog"><div className="dialog-heading"><div><p className="eyebrow">NEW STORY · LOCAL FIRST</p><h2>这一次，想写一个怎样的故事？</h2></div><button className="icon-button" onClick={onClose}><X size={18} /></button></div><div className="creation-paths"><button className="active"><Sparkles size={20} /><b>从一个想法开始</b><small>立即创建 SQLite 项目与首章</small></button><button disabled><FileText size={20} /><b>导入已有大纲</b><small>下一纵切开放</small></button><button disabled><Bot size={20} /><b>交给 AI 导演</b><small>规则引擎接入后开放</small></button></div><label>书名<input className="dialog-input" value={title} maxLength={120} onChange={event => setTitle(event.target.value)} /></label><label>一句话想法<textarea value={premise} onChange={event => setPremise(event.target.value)} /></label><div className="quick-fields"><label>主要类型<select value={genre} onChange={event => setGenre(event.target.value)}><option>近未来悬疑</option><option>古风群像</option><option>奇幻冒险</option><option>现实情感</option></select></label><label>存储方式<select disabled value="SQLite"><option>SQLite</option></select></label><label>模型适配器<select disabled value="本地确定性"><option>本地确定性</option></select></label></div>{error && <div className="dialog-error"><AlertCircle size={14} />{error}</div>}<footer><button className="secondary-button" onClick={onClose}>稍后再说</button><button className="primary-button" disabled={creating || !title.trim()} onClick={submit}>{creating ? <LoaderCircle className="spin" size={16} /> : <Plus size={16} />}{creating ? '正在创建…' : '创建本地项目'}</button></footer></div></div>
+  return <div className="modal-backdrop" onMouseDown={event => event.target === event.currentTarget && onClose()}><div className="new-book-dialog"><div className="dialog-heading"><div><p className="eyebrow">NEW STORY · LOCAL FIRST</p><h2>这一次，想写一个怎样的故事？</h2></div><button className="icon-button" onClick={onClose}><X size={18} /></button></div><div className="creation-paths"><button className="active"><Sparkles size={20} /><b>从一个想法开始</b><small>立即创建 SQLite 项目与首章</small></button><button disabled><FileText size={20} /><b>导入已有大纲</b><small>下一纵切开放</small></button><button disabled><Bot size={20} /><b>交给 AI 导演</b><small>规则引擎接入后开放</small></button></div><label>书名<input className="dialog-input" value={title} maxLength={120} onChange={event => setTitle(event.target.value)} /></label><label>一句话想法<textarea value={premise} onChange={event => setPremise(event.target.value)} /></label><div className="quick-fields"><label>主要类型<select value={genre} onChange={event => setGenre(event.target.value)}><option>近未来悬疑</option><option>古风群像</option><option>奇幻冒险</option><option>现实情感</option></select></label><label>存储方式<select disabled value="SQLite"><option>SQLite</option></select></label><label>模型适配器<select disabled value={providerName}><option>{providerName}</option></select></label></div>{error && <div className="dialog-error"><AlertCircle size={14} />{error}</div>}<footer><button className="secondary-button" onClick={onClose}>稍后再说</button><button className="primary-button" disabled={creating || !title.trim()} onClick={submit}>{creating ? <LoaderCircle className="spin" size={16} /> : <Plus size={16} />}{creating ? '正在创建…' : '创建本地项目'}</button></footer></div></div>
 }
 
 
