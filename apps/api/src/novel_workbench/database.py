@@ -143,6 +143,37 @@ CREATE TABLE IF NOT EXISTS candidate_metrics (
     sampled_input_chars INTEGER NOT NULL DEFAULT 0,
     evaluated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS director_runs (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    status TEXT NOT NULL CHECK(status IN ('running', 'advancing', 'paused', 'completed', 'cancelled', 'failed')),
+    requested_chapters INTEGER NOT NULL CHECK(requested_chapters BETWEEN 1 AND 5),
+    completed_chapters INTEGER NOT NULL DEFAULT 0,
+    next_chapter_number INTEGER NOT NULL,
+    instruction TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK(mode IN ('rules', 'auto')),
+    candidate_count INTEGER NOT NULL,
+    min_overall_score REAL NOT NULL,
+    max_provider_calls_per_chapter INTEGER NOT NULL,
+    reject_on_warn INTEGER NOT NULL DEFAULT 0,
+    stop_reason TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS director_run_steps (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES director_runs(id) ON DELETE CASCADE,
+    step_number INTEGER NOT NULL,
+    chapter_id TEXT NOT NULL REFERENCES chapters(id) ON DELETE CASCADE,
+    status TEXT NOT NULL CHECK(status IN ('committed', 'paused')),
+    reason_code TEXT NOT NULL,
+    selected_candidate_id TEXT,
+    calls_made INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(run_id, step_number)
+);
 """
 
 

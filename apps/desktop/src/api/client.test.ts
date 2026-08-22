@@ -649,3 +649,234 @@ describe('cross-origin intent header', () => {
     expect(headers.get('Content-Type')).toBeNull()
   })
 })
+
+
+describe('automatic director step API', () => {
+  const metricsPayload = {
+    evaluator_version: '1.0.0',
+    is_heuristic: true,
+    disclaimer: '启发式机械质量评价，不构成文学判断。',
+    overall_score: 0.95,
+    dimensions: [{
+      name: 'length',
+      score: 0.9,
+      status: 'pass' as const,
+      detail: '续写长度合理。',
+      evidence: {},
+    }],
+    issues: [],
+    sampled: false,
+    sampled_input_chars: 0,
+    evaluated_at: '2026-08-10T00:03:01Z',
+  }
+
+  const evidence = (id: string, index: number, overall: number, codes: string[], eligible: boolean) => ({
+    candidate: { ...candidate, id },
+    index_in_batch: index,
+    metrics: { ...metricsPayload, overall_score: overall },
+    overall_score: overall,
+    dimension_statuses: { length: 'pass' },
+    fail_dimensions: [],
+    warn_dimensions: [],
+    rejection_codes: codes,
+    eligible,
+  })
+
+  const committed = {
+    status: 'committed' as const,
+    reason: { code: 'winner_selected', detail: '从 2 个合格候选中选出得分最高者（overall 0.950）。' },
+    chapter_id: 'chapter-1',
+    mode: 'rules' as const,
+    batch_id: 'batch-director-1',
+    source_revision: 2,
+    requested_count: 2,
+    calls_made: 2,
+    provider_name: 'deterministic-local',
+    min_overall_score: 0.7,
+    max_provider_calls: 2,
+    reject_on_warn: true,
+    selected_candidate_id: 'candidate-d1',
+    candidate_evidence: [
+      evidence('candidate-d0', 0, 0.8, [], true),
+      evidence('candidate-d1', 1, 0.95, [], true),
+    ],
+    accept: {
+      chapter: { ...project.chapters[0], canon_text: '雾里的广播再次响起。', revision: 3 },
+      candidate: { ...candidate, status: 'accepted', accepted_at: '2026-08-10T00:03:02Z' },
+      commit: {
+        id: 'commit-d1', chapter_id: 'chapter-1', candidate_id: 'candidate-d1',
+        chapter_revision: 3, rollback_text: '', committed_text: '雾里的广播再次响起。',
+        created_at: '2026-08-10T00:03:02Z',
+      },
+      state_snapshot: {
+        id: 'state-d1', project_id: 'project-1', chapter_id: 'chapter-1', chapter_revision: 3,
+        created_at: '2026-08-10T00:03:02Z',
+        state: { chapter_revision: 3, word_count: 11, active_characters: [], introduced_facts: ['广播再次响起'] },
+      },
+      state_candidate: null,
+    },
+    state: null,
+  }
+
+  const paused = {
+    status: 'paused' as const,
+    reason: { code: 'no_eligible_candidate', detail: '无合格候选（below_threshold×2），候选已保留为 pending，Canon 未改动。' },
+    chapter_id: 'chapter-1',
+    mode: 'rules' as const,
+    batch_id: 'batch-director-p1',
+    source_revision: 1,
+    requested_count: 2,
+    calls_made: 2,
+    provider_name: 'deterministic-local',
+    min_overall_score: 0.7,
+    max_provider_calls: 2,
+    reject_on_warn: true,
+    selected_candidate_id: null,
+    candidate_evidence: [
+      evidence('candidate-p0', 0, 0.55, ['below_threshold'], false),
+      evidence('candidate-p1', 1, 0.6, ['below_threshold'], false),
+    ],
+    accept: null,
+    state: null,
+  }
+
+  it('runs a director step with the visible policy body', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(committed), { status: 200 }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    await expect(client.runDirectorStep('chapter-1', {
+      mode: 'rules',
+      instruction: '推进未知威胁，并保持当前视角与克制悬疑语气',
+      candidate_count: 2,
+      min_overall_score: 0.7,
+      max_provider_calls: 2,
+      reject_on_warn: true,
+    })).resolves.toEqual(committed)
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://127.0.0.1:8765/api/chapters/chapter-1/director-step',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          mode: 'rules',
+          instruction: '推进未知威胁，并保持当前视角与克制悬疑语气',
+          candidate_count: 2,
+          min_overall_score: 0.7,
+          max_provider_calls: 2,
+          reject_on_warn: true,
+        }),
+      }),
+    )
+  })
+
+  it('reads a paused director step with per-candidate audit evidence', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(paused), { status: 200 }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    await expect(client.runDirectorStep('chapter-1', {
+      mode: 'auto',
+      instruction: '推进未知威胁',
+      candidate_count: 2,
+      min_overall_score: 0.6,
+      max_provider_calls: 2,
+      reject_on_warn: false,
+    })).resolves.toEqual(paused)
+    expect(fetcher).toHaveBeenCalledWith(
+      'http://127.0.0.1:8765/api/chapters/chapter-1/director-step',
+      expect.any(Object),
+    )
+  })
+
+  it('attaches the intent header to director step requests', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(paused), { status: 200 }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    await client.runDirectorStep('chapter-1', {
+      mode: 'rules',
+      instruction: 'x',
+      candidate_count: 2,
+      min_overall_score: 0.7,
+      max_provider_calls: 2,
+      reject_on_warn: true,
+    })
+
+    const init = fetcher.mock.calls[0][1] as RequestInit
+    const headers = new Headers(init.headers)
+    expect(headers.get('X-Requested-With')).toBe('ai-novel-workbench')
+    expect(headers.get('Content-Type')).toBe('application/json')
+  })
+
+  it('maps a budget-exceeded director step to a 400 ApiError', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({
+        detail: {
+          code: 'budget_exceeded',
+          candidate_count: 3,
+          max_provider_calls: 2,
+          message: '候选数量超出模型调用预算，未发起任何模型调用。',
+        },
+      }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    const request = client.runDirectorStep('chapter-1', {
+      mode: 'rules',
+      instruction: 'x',
+      candidate_count: 3,
+      min_overall_score: 0.7,
+      max_provider_calls: 2,
+      reject_on_warn: true,
+    })
+
+    await expect(request).rejects.toBeInstanceOf(ApiError)
+    await expect(request).rejects.toMatchObject({
+      status: 400,
+      detail: { code: 'budget_exceeded', candidate_count: 3, max_provider_calls: 2 },
+    })
+  })
+})
+
+
+describe('bounded director run API', () => {
+  const run = {
+    id: 'run-1', project_id: 'project-1', status: 'running' as const,
+    requested_chapters: 3, completed_chapters: 0, next_chapter_number: 1,
+    instruction: '推进主线', mode: 'auto' as const, candidate_count: 2,
+    min_overall_score: 0.6, max_provider_calls_per_chapter: 2,
+    reject_on_warn: false, stop_reason: null,
+    created_at: '2026-08-22T00:00:00Z', updated_at: '2026-08-22T00:00:00Z', steps: [],
+  }
+
+  it('creates, reads, advances, pauses, resumes, and cancels a run', async () => {
+    const fetcher = vi.fn().mockImplementation(async () =>
+      new Response(JSON.stringify(run), { status: 200 }))
+    const client = createApiClient('http://127.0.0.1:8765', fetcher)
+
+    await client.createDirectorRun('project-1', {
+      chapter_count: 3, instruction: '推进主线', mode: 'auto', candidate_count: 2,
+      min_overall_score: 0.6, max_provider_calls_per_chapter: 2, reject_on_warn: false,
+    })
+    await client.getDirectorRun('run-1')
+    await client.advanceDirectorRun('run-1')
+    await client.pauseDirectorRun('run-1')
+    await client.resumeDirectorRun('run-1')
+    await client.cancelDirectorRun('run-1')
+
+    expect(fetcher.mock.calls.map(call => [call[0], (call[1] as RequestInit).method])).toEqual([
+      ['http://127.0.0.1:8765/api/projects/project-1/director-runs', 'POST'],
+      ['http://127.0.0.1:8765/api/director-runs/run-1', undefined],
+      ['http://127.0.0.1:8765/api/director-runs/run-1/advance', 'POST'],
+      ['http://127.0.0.1:8765/api/director-runs/run-1/pause', 'POST'],
+      ['http://127.0.0.1:8765/api/director-runs/run-1/resume', 'POST'],
+      ['http://127.0.0.1:8765/api/director-runs/run-1/cancel', 'POST'],
+    ])
+  })
+})
