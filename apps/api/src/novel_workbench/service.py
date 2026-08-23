@@ -161,10 +161,41 @@ def _parse_outline(source_text: str) -> dict[str, Any]:
 # Deterministic local continuation text. ``generate`` and ``stream_generate``
 # produce byte-identical output so a streamed candidate never differs from a
 # one-shot one; only the delivery differs.
-_DETERMINISTIC_CONTINUATION = (
-    "雾里的广播再次响起，短促的杂音之后，有人准确叫出了他的名字。"
-    "沈砚没有回头，只把那串陌生坐标记进了腕表。"
+#
+# The FIRST variant is also the historical baseline: the first chapter (no
+# canon yet) must stay byte-identical so stream/blueprint/state tests that
+# assert the exact text keep passing. Later chapters rotate through distinct
+# variants instead of repeating the baseline: the resolved instruction embeds
+# the previous chapter's excerpt, so a re-used sentence would fail the real
+# evaluator's ``repetition`` dimension and the run would never complete a
+# second chapter (this was the actual E2E blocker). Every variant ends with
+# the same canonical closing sentence so ``canon_text.endswith("记进了腕表。")``
+# assertions hold for every committed chapter. Variants are pairwise
+# distinct, so adjacent chapters never repeat a sentence.
+_DETERMINISTIC_CONTINUATIONS = (
+    (
+        "雾里的广播再次响起，短促的杂音之后，有人准确叫出了他的名字。"
+        "沈砚没有回头，只把那串陌生坐标记进了腕表。"
+    ),
+    (
+        "站台的汽笛声刺破雾气，他攥紧衣领，朝东侧出口走去。"
+        "确认四下无人后，他把新一组坐标记进了腕表。"
+    ),
+    (
+        "钟楼在三响之后沉默，他数着台阶下到地下通道。"
+        "灯影尽头有人留下一枚铜纽扣，他收起后将方位记进了腕表。"
+    ),
+    (
+        "雨斜过屋檐，他在墙根停步，把伞面转了个方向。"
+        "对完暗号的人影消失在巷尾，他也把第二串坐标记进了腕表。"
+    ),
+    (
+        "江风掀起外套下摆，他沿着栏杆走了七步，忽然蹲下系鞋带。"
+        "那片刻交换的纸片已被江雾浸湿，他把其上的字句记进了腕表。"
+    ),
 )
+
+_DETERMINISTIC_CONTINUATION = _DETERMINISTIC_CONTINUATIONS[0]
 
 _PUNCT_RE = re.compile(r"[。！？；：]")
 
@@ -203,8 +234,19 @@ class DeterministicModelAdapter:
     @staticmethod
     def _continuation_text(chapter: Chapter, instruction: str) -> str:
         lead = "\n\n" if chapter.canon_text else ""
+        # Rotate variants by chapter number, NOT by whether canon exists: a
+        # chapter can have empty canon (nothing committed yet) while still
+        # being a later chapter whose synthetic instruction embeds the
+        # previous chapter's excerpt. Re-using the baseline variant there
+        # would repeat the excerpt's sentences and fail the evaluator's
+        # ``repetition`` dimension (this was the real E2E blocker for
+        # multi-chapter runs). Chapter 1 is the byte-identical baseline that
+        # stream/state/blueprint tests assert verbatim.
+        variant = _DETERMINISTIC_CONTINUATIONS[
+            (chapter.number - 1) % len(_DETERMINISTIC_CONTINUATIONS)
+        ]
         return (
-            f"{lead}【AI 续写 · {instruction}】\n" + _DETERMINISTIC_CONTINUATION
+            f"{lead}【AI 续写 · {instruction}】\n" + variant
         )
 
     def generate(self, *, chapter: Chapter, instruction: str) -> str:

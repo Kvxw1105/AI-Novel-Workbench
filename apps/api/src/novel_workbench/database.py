@@ -169,7 +169,7 @@ CREATE TABLE IF NOT EXISTS director_run_steps (
     run_id TEXT NOT NULL REFERENCES director_runs(id) ON DELETE CASCADE,
     step_number INTEGER NOT NULL,
     chapter_id TEXT NOT NULL REFERENCES chapters(id) ON DELETE CASCADE,
-    status TEXT NOT NULL CHECK(status IN ('committed', 'paused', 'awaiting_approval')),
+    status TEXT NOT NULL CHECK(status IN ('committed', 'paused', 'awaiting_approval', 'recovered')),
     reason_code TEXT NOT NULL,
     selected_candidate_id TEXT,
     calls_made INTEGER NOT NULL,
@@ -254,6 +254,7 @@ class Database:
                     if "duplicate column name" not in str(error):
                         raise
             self._migrate_director_run_schema_v2(connection)
+            self._migrate_director_step_recovered_status(connection)
 
     @staticmethod
     def _migrate_director_run_schema_v2(connection: sqlite3.Connection) -> None:
@@ -325,7 +326,7 @@ class Database:
                     run_id TEXT NOT NULL REFERENCES director_runs(id) ON DELETE CASCADE,
                     step_number INTEGER NOT NULL,
                     chapter_id TEXT NOT NULL REFERENCES chapters(id) ON DELETE CASCADE,
-                    status TEXT NOT NULL CHECK(status IN ('committed', 'paused', 'awaiting_approval')),
+                    status TEXT NOT NULL CHECK(status IN ('committed', 'paused', 'awaiting_approval', 'recovered')),
                     reason_code TEXT NOT NULL,
                     selected_candidate_id TEXT,
                     calls_made INTEGER NOT NULL,
@@ -348,6 +349,60 @@ class Database:
             connection.execute("DROP TABLE director_run_steps")
             connection.execute(
                 "ALTER TABLE director_run_steps_v2 RENAME TO director_run_steps"
+            )
+        finally:
+            connection.execute("PRAGMA foreign_keys = ON")
+
+    @staticmethod
+    def _migrate_director_step_recovered_status(connection: sqlite3.Connection) -> None:
+        """Widen ``director_run_steps.status`` to accept the ``recovered``
+        audit marker.
+
+        A restarted driver writes ``recovered`` onto a stale committed
+        placeholder whose chapter was never accepted (revision 0, crash
+        before the accept took effect). Fresh databases already carry the
+        widened CHECK in SCHEMA; databases created before it existed are
+        rebuilt in place, preserving every row.
+        """
+        row = connection.execute(
+            "SELECT sql FROM sqlite_master "
+            "WHERE type = 'table' AND name = 'director_run_steps'"
+        ).fetchone()
+        if row is None or "recovered" in (row[0] or ""):
+            return
+
+        connection.execute("PRAGMA foreign_keys = OFF")
+        try:
+            connection.execute(
+                """
+                CREATE TABLE director_run_steps_v3 (
+                    id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL REFERENCES director_runs(id) ON DELETE CASCADE,
+                    step_number INTEGER NOT NULL,
+                    chapter_id TEXT NOT NULL REFERENCES chapters(id) ON DELETE CASCADE,
+                    status TEXT NOT NULL CHECK(status IN ('committed', 'paused', 'awaiting_approval', 'recovered')),
+                    reason_code TEXT NOT NULL,
+                    selected_candidate_id TEXT,
+                    calls_made INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(run_id, step_number)
+                )
+                """
+            )
+            connection.execute(
+                """
+                INSERT INTO director_run_steps_v3 (
+                    id, run_id, step_number, chapter_id, status, reason_code,
+                    selected_candidate_id, calls_made, created_at
+                )
+                SELECT id, run_id, step_number, chapter_id, status, reason_code,
+                    selected_candidate_id, calls_made, created_at
+                FROM director_run_steps
+                """
+            )
+            connection.execute("DROP TABLE director_run_steps")
+            connection.execute(
+                "ALTER TABLE director_run_steps_v3 RENAME TO director_run_steps"
             )
         finally:
             connection.execute("PRAGMA foreign_keys = ON")

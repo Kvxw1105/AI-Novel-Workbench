@@ -1265,6 +1265,21 @@ class NovelRepository:
         return _applied_state_from_row(row) if row is not None else None
 
 
+# Columns an :meth:`DirectorEventLedger.append_with_run_update` call may write
+# on director_runs alongside the appended event. Locked to this set so the
+# dynamic SET clause can never be injection-driven.
+_RUN_UPDATE_COLUMNS = frozenset(
+    {
+        "status",
+        "completed_chapters",
+        "next_chapter_number",
+        "stop_reason",
+        "stop_request",
+        "updated_at",
+    }
+)
+
+
 class DirectorEventLedger:
     """Append-only, per-run ordered event ledger.
 
@@ -1317,6 +1332,86 @@ class DirectorEventLedger:
                 "UPDATE director_runs SET last_event_sequence = ? WHERE id = ?",
                 (sequence, run_id),
             )
+        return sequence
+
+    def append_with_run_update(
+        self,
+        *,
+        run_id: str,
+        event_type: str,
+        run_updates: dict[str, Any],
+        chapter_id: str | None = None,
+        chapter_number: int | None = None,
+        payload: dict | None = None,
+        created_at: str | None = None,
+        run_where: str | None = None,
+        run_where_params: tuple = (),
+    ) -> int | None:
+        """Append one ledger event and update the run row in a single
+        immediate transaction, so an observable status flip is never ahead of
+        the event that explains it (and vice versa): a poller that sees the
+        run in its new state is guaranteed the full ledger up to that event.
+
+        ``run_updates`` keys are validated against :data:`_RUN_UPDATE_COLUMNS`
+        (insertion-proof; unknown keys raise ``ValueError``). The run's
+        ``last_event_sequence`` is always set to the newly appended sequence.
+        When ``run_where`` is given and the UPDATE matches no row the whole
+        transaction is rolled back and ``None`` is returned.
+        """
+        invalid = set(run_updates) - _RUN_UPDATE_COLUMNS
+        if invalid:
+            raise ValueError(
+                f"unsupported director run update keys: {sorted(invalid)}"
+            )
+        now = created_at or _now()
+        if "updated_at" not in run_updates:
+            run_updates = {**run_updates, "updated_at": now}
+
+        class _NotApplied(Exception):
+            pass
+
+        try:
+            with self.database.transaction(immediate=True) as connection:
+                row = connection.execute(
+                    "SELECT COALESCE(MAX(sequence), 0) + 1 FROM director_events "
+                    "WHERE run_id = ?",
+                    (run_id,),
+                ).fetchone()
+                sequence = int(row[0])
+                connection.execute(
+                    """
+                    INSERT INTO director_events
+                        (run_id, sequence, event_type, chapter_id, chapter_number,
+                         payload_json, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        run_id,
+                        sequence,
+                        event_type,
+                        chapter_id,
+                        chapter_number,
+                        json.dumps(payload or {}, ensure_ascii=False),
+                        now,
+                    ),
+                )
+                assignments = ", ".join(
+                    f"{key} = ?" for key in run_updates
+                )
+                where_sql = "WHERE id = ?"
+                params: list = [*run_updates.values(), sequence, run_id]
+                if run_where:
+                    where_sql += f" AND ({run_where})"
+                    params.extend(run_where_params)
+                cursor = connection.execute(
+                    f"UPDATE director_runs SET {assignments}, "
+                    "last_event_sequence = ? " + where_sql,
+                    params,
+                )
+                if cursor.rowcount == 0:
+                    raise _NotApplied
+        except _NotApplied:
+            return None
         return sequence
 
     def list_after(

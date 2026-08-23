@@ -117,6 +117,36 @@ class DirectorDriver:
             chapter = self.run_service._chapter_for_number(
                 run["project_id"], run["next_chapter_number"]
             )
+
+            # Exactly-once checkpoint: a committed step row for this chapter
+            # means a previous process already recorded the pre-accept
+            # placeholder (or finished accepting) before crashing. The truth
+            # for "the accept already committed Canon" is an accepted
+            # candidate row — never the chapter revision, which an author edit
+            # also increments. Recover without ever generating and accepting
+            # the chapter twice.
+            committed_step = self.run_service.has_committed_step(run_id, chapter.id)
+            if committed_step is not None:
+                if not self.run_service.chapter_has_accepted_candidate(chapter.id):
+                    # Crash happened before the accept took effect (or the
+                    # placeholder pre-dates it): the placeholder is stale.
+                    # Mark it recovered (audit trail) and regenerate the
+                    # chapter normally below.
+                    self.run_service._update_step_status(
+                        run_id=run_id,
+                        step_number=committed_step["step_number"],
+                        status="recovered",
+                        reason_code="recovered_before_accept",
+                        selected_candidate_id=committed_step["selected_candidate_id"],
+                    )
+                    run = self.run_service.get_run(run_id)
+                else:
+                    # The accept already committed Canon; the previous process
+                    # crashed before writing the ledger/cursor work. Carry the
+                    # run forward without regenerating or re-accepting.
+                    self._carry_forward(run, chapter, committed_step)
+                    continue
+
             self.run_service._emit(
                 run_id,
                 "chapter_started",
@@ -191,21 +221,44 @@ class DirectorDriver:
                 self.run_service.open_approval(run, result)
                 return
 
-            # Auto / rules mode: accept exactly once, then keep going.
+            # Auto / rules mode: reserve this chapter's step row BEFORE the
+            # accept. A crash in the accept→finish window is then detectable
+            # on restart (a committed placeholder with chapter revision > 0)
+            # and the accept is never re-run; finish_committed reuses this
+            # row, keeping step numbers contiguous.
+            step_number = self.run_service._next_step_number(run)
+            self.run_service._record_step(
+                run_id=run_id,
+                step_number=step_number,
+                chapter_id=chapter.id,
+                status="committed",
+                reason_code="winner_selected",
+                selected_candidate_id=result.selected_candidate_id,
+                calls_made=result.calls_made,
+            )
             try:
                 accept, applied, _state_note = (
                     self.director_service._accept_winner(result.selected_candidate_id)
                 )
             except StaleCandidateError:
-                # The chapter moved under the run (author edited it): pause at
-                # the boundary rather than forcing a commit onto the new
-                # revision. Canon stays untouched.
+                # The chapter moved under the run (author edited it): convert
+                # the placeholder into the paused step (the run already has
+                # that step row — no second insert) and park the run. Canon
+                # stays untouched.
+                self.run_service._update_step_status(
+                    run_id=run_id,
+                    step_number=step_number,
+                    status="paused",
+                    reason_code="stale_chapter_revision",
+                    selected_candidate_id=result.selected_candidate_id,
+                )
                 self.run_service.pause_with_reason(
                     run,
                     chapter_id=chapter.id,
                     chapter_number=chapter.number,
                     reason_code="stale_chapter_revision",
                     calls_made=result.calls_made,
+                    step_number=step_number,
                 )
                 return
 
@@ -213,23 +266,95 @@ class DirectorDriver:
             # Loop: next iteration re-reads status (completed → exit) and any
             # stop request recorded at this boundary.
 
-    def _safe_fail(self, run_id: str, error: Exception) -> None:
-        """Terminal failure: mark the run failed and emit one event. No Canon
-        was written by the failed step by construction."""
-        try:
+    def _carry_forward(
+        self,
+        run: dict[str, Any],
+        chapter: Any,
+        committed_step: dict,
+    ) -> None:
+        """Finish the ledger + cursor work a crashed process never wrote after
+        an accept that already committed Canon (chapter revision > 0).
+
+        The committed step row and the Canon commit already exist; only the
+        ``committed``/``state_updated`` events and the run cursor are missing.
+        Emits the events first; the terminal ``completed`` flip is atomic with
+        its event, exactly like :meth:`DirectorRunService.finish_committed`.
+        """
+        run_id = run["id"]
+        completed = run["completed_chapters"] + 1
+        finished = completed >= run["requested_chapters"]
+        next_number = run["next_chapter_number"] + 1
+        # Idempotence guard: a crash between the event write and the cursor
+        # write leaves this run restartable again, so only emit the chapter's
+        # commit events when the ledger does not already carry them.
+        if not self.run_service.has_committed_event(run_id, chapter.id):
+            self.run_service._emit(
+                run_id,
+                "committed",
+                chapter_id=chapter.id,
+                chapter_number=chapter.number,
+                payload={
+                    "candidate_id": committed_step["selected_candidate_id"],
+                    "chapter_revision": chapter.revision,
+                    "completed_chapters": completed,
+                    "requested_chapters": run["requested_chapters"],
+                },
+            )
+            self.run_service._emit(
+                run_id,
+                "state_updated",
+                chapter_id=chapter.id,
+                chapter_number=chapter.number,
+                payload={"chapter_revision": chapter.revision},
+            )
+        now = _now()
+        if finished:
+            self.run_service.events.append_with_run_update(
+                run_id=run_id,
+                event_type="completed",
+                run_updates={
+                    "status": "completed",
+                    "completed_chapters": completed,
+                    "next_chapter_number": next_number,
+                    "stop_reason": None,
+                    "updated_at": now,
+                },
+                payload={
+                    "completed_chapters": completed,
+                    "requested_chapters": run["requested_chapters"],
+                },
+            )
+        else:
+            # No terminal event accompanies the cursor move; the events above
+            # are already durable.
             with self.repository.database.transaction(immediate=True) as connection:
                 connection.execute(
                     """
                     UPDATE director_runs
-                    SET status = 'failed', stop_reason = ?, updated_at = ?
-                    WHERE id = ? AND status = 'running'
+                    SET status = 'running', completed_chapters = ?,
+                        next_chapter_number = ?, stop_reason = NULL, updated_at = ?
+                    WHERE id = ?
                     """,
-                    (error.__class__.__name__, _now(), run_id),
+                    (completed, next_number, now, run_id),
                 )
-            self.run_service._emit(
-                run_id,
-                "failed",
+
+    def _safe_fail(self, run_id: str, error: Exception) -> None:
+        """Terminal failure: mark the run failed and emit the ``failed`` event
+        in one immediate transaction, so a poller that sees ``failed`` also
+        sees its event. No Canon was written by the failed step by
+        construction."""
+        try:
+            self.run_service.events.append_with_run_update(
+                run_id=run_id,
+                event_type="failed",
+                run_updates={
+                    "status": "failed",
+                    "stop_reason": error.__class__.__name__,
+                    "updated_at": _now(),
+                },
                 payload={"error_class": error.__class__.__name__},
+                run_where="status = 'running'",
+                run_where_params=(),
             )
         except Exception:  # noqa: BLE001 - best effort
             pass

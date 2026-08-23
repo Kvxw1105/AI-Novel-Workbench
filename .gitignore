@@ -9,7 +9,8 @@ build/
 coverage/
 .vite/
 artifacts/
-.runtime/
+.runtime/*
+!.runtime/e2e.sh
 apps/desktop/src/assets/
 apps/desktop/public/icons.svg
 

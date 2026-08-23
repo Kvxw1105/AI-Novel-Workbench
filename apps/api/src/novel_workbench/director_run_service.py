@@ -391,22 +391,37 @@ class DirectorRunService:
             self._emit(run_id, "pause_requested", payload={"action": "pause"})
             return self.get_run(run_id)
         if run["status"] == "running":
-            updated = self._transition(
-                run_id, allowed=("running",), target="paused", reason="user_paused"
+            updated = self.events.append_with_run_update(
+                run_id=run_id,
+                event_type="paused",
+                run_updates={
+                    "status": "paused",
+                    "stop_reason": "user_paused",
+                    "updated_at": _now(),
+                },
+                payload={"reason": "user_paused"},
+                run_where="status = 'running'",
+                run_where_params=(),
             )
-            self._emit(run_id, "paused", payload={"reason": "user_paused"})
-            return updated
+            if updated is None:
+                raise DirectorRunStateError(run_id, "changed_concurrently")
+            return self.get_run(run_id)
         if run["status"] in ("advancing", "awaiting_approval"):
-            updated = self._transition(
-                run_id,
-                allowed=(run["status"],),
-                target="paused",
-                reason="user_paused",
+            updated = self.events.append_with_run_update(
+                run_id=run_id,
+                event_type="paused",
+                run_updates={
+                    "status": "paused",
+                    "stop_reason": "user_paused",
+                    "updated_at": _now(),
+                },
+                payload={"reason": "user_paused", "phase": "idle"},
+                run_where="status IN ('advancing', 'awaiting_approval')",
+                run_where_params=(),
             )
-            self._emit(
-                run_id, "paused", payload={"reason": "user_paused", "phase": "idle"}
-            )
-            return updated
+            if updated is None:
+                raise DirectorRunStateError(run_id, "changed_concurrently")
+            return self.get_run(run_id)
         raise DirectorRunStateError(run_id, run["status"])
 
     def cancel(self, run_id: str) -> dict[str, Any]:
@@ -430,31 +445,40 @@ class DirectorRunService:
             self._emit(run_id, "pause_requested", payload={"action": "cancel"})
             return self.get_run(run_id)
         if run["status"] == "running":
-            updated = self._transition(
-                run_id,
-                allowed=("running",),
-                target="cancelled",
-                reason="user_cancelled",
-            )
-            self._emit(
-                run_id,
-                "cancelled",
+            updated = self.events.append_with_run_update(
+                run_id=run_id,
+                event_type="cancelled",
+                run_updates={
+                    "status": "cancelled",
+                    "stop_reason": "user_cancelled",
+                    "updated_at": _now(),
+                },
                 payload={"reason": "user_cancelled", "completed_chapters": 0},
+                run_where="status = 'running'",
+                run_where_params=(),
             )
-            return updated
+            if updated is None:
+                raise DirectorRunStateError(run_id, "changed_concurrently")
+            return self.get_run(run_id)
         if run["status"] in ("paused", "advancing", "awaiting_approval"):
-            updated = self._transition(
-                run_id,
-                allowed=(run["status"],),
-                target="cancelled",
-                reason="user_cancelled",
+            updated = self.events.append_with_run_update(
+                run_id=run_id,
+                event_type="cancelled",
+                run_updates={
+                    "status": "cancelled",
+                    "stop_reason": "user_cancelled",
+                    "updated_at": _now(),
+                },
+                payload={
+                    "reason": "user_cancelled",
+                    "completed_chapters": run["completed_chapters"],
+                },
+                run_where="status IN ('paused', 'advancing', 'awaiting_approval')",
+                run_where_params=(),
             )
-            self._emit(
-                run_id,
-                "cancelled",
-                payload={"reason": "user_cancelled", "completed_chapters": updated["completed_chapters"]},
-            )
-            return updated
+            if updated is None:
+                raise DirectorRunStateError(run_id, "changed_concurrently")
+            return self.get_run(run_id)
         raise DirectorRunStateError(run_id, run["status"])
 
     def resume(self, run_id: str) -> dict[str, Any]:
@@ -465,57 +489,55 @@ class DirectorRunService:
         """
         run = self.get_run(run_id)
         if run["status"] in ("paused", "advancing"):
-            updated = self._transition(
-                run_id,
-                allowed=("paused", "advancing"),
-                target="running",
-                reason=None,
+            applied = self.events.append_with_run_update(
+                run_id=run_id,
+                event_type="resumed",
+                run_updates={
+                    "status": "running",
+                    "stop_reason": None,
+                    "updated_at": _now(),
+                },
+                payload={},
+                run_where="status IN ('paused', 'advancing')",
+                run_where_params=(),
             )
-            self._emit(run_id, "resumed", payload={})
-            return updated
+            if applied is None:
+                raise DirectorRunStateError(run_id, "changed_concurrently")
+            return self.get_run(run_id)
         raise DirectorRunStateError(run_id, run["status"])
 
     def consume_stop(self, run_id: str) -> str | None:
         """Driver boundary hook: apply a pending stop request if any.
 
         Returns the action ('pause' | 'cancel') that was applied, or None.
-        The driver emits the terminal event afterwards so the emitted
-        ``paused``/``cancelled`` carries the reason.
+        The terminal ``paused``/``cancelled`` event is written in the same
+        immediate transaction as the status flip, so a poller that observes
+        the terminal status is guaranteed to also observe its event.
         """
         run = self.get_run(run_id)
         action = run["stop_request"]
         if action is None:
             return None
-        now = _now()
-        with self.repository.database.transaction(immediate=True) as connection:
-            cursor = connection.execute(
-                """
-                UPDATE director_runs
-                SET status = ?, stop_reason = ?, stop_request = NULL, updated_at = ?
-                WHERE id = ? AND status = 'running' AND stop_request = ?
-                """,
-                (
-                    "paused" if action == "pause" else "cancelled",
-                    "user_paused" if action == "pause" else "user_cancelled",
-                    now,
-                    run_id,
-                    action,
-                ),
-            )
-            applied = cursor.rowcount == 1
-        if applied:
-            if action == "pause":
-                self._emit(run_id, "paused", payload={"reason": "user_paused"})
-            else:
-                self._emit(
-                    run_id,
-                    "cancelled",
-                    payload={
-                        "reason": "user_cancelled",
-                        "completed_chapters": run["completed_chapters"],
-                    },
-                )
-        return action if applied else None
+        paused = action == "pause"
+        status = "paused" if paused else "cancelled"
+        reason = "user_paused" if paused else "user_cancelled"
+        payload: dict[str, Any] = {"reason": reason}
+        if not paused:
+            payload["completed_chapters"] = run["completed_chapters"]
+        applied = self.events.append_with_run_update(
+            run_id=run_id,
+            event_type=status,
+            run_updates={
+                "status": status,
+                "stop_reason": reason,
+                "stop_request": None,
+                "updated_at": _now(),
+            },
+            payload=payload,
+            run_where="status = 'running' AND stop_request = ?",
+            run_where_params=(action,),
+        )
+        return action if applied is not None else None
 
     def recover_after_crash(self) -> tuple[str, ...]:
         """Return run ids stranded by a previous process that must be driven
@@ -597,6 +619,60 @@ class DirectorRunService:
                 (status, reason_code, selected_candidate_id, run_id, step_number),
             )
 
+    def has_committed_step(self, run_id: str, chapter_id: str) -> dict | None:
+        """Earliest ``committed`` step row of a run for one chapter, if any.
+
+        The driver uses this as its restart checkpoint: a committed step
+        means a previous process already accepted a candidate for the chapter
+        (or at least pre-recorded the placeholder before accepting), so the
+        chapter must never be accepted twice.
+        """
+        with self.repository.database.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM director_run_steps
+                WHERE run_id = ? AND chapter_id = ? AND status = 'committed'
+                ORDER BY step_number
+                LIMIT 1
+                """,
+                (run_id, chapter_id),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def chapter_has_accepted_candidate(self, chapter_id: str) -> bool:
+        """Whether a canonical commit really happened for the chapter.
+
+        The truth for "the accept took effect" is a candidate row flipped to
+        ``accepted`` inside the accept's own immediate transaction — never the
+        chapter revision, which an author edit also increments.
+        """
+        with self.repository.database.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT 1 FROM candidates
+                WHERE chapter_id = ? AND status = 'accepted'
+                LIMIT 1
+                """,
+                (chapter_id,),
+            ).fetchone()
+        return row is not None
+
+    def has_committed_event(self, run_id: str, chapter_id: str) -> bool:
+        """Whether the ledger already carries this chapter's ``committed``
+        event (used as idempotence guard by the crash-recovery carry-forward,
+        so a crash between the event write and the cursor write never emits
+        the same chapter's commit twice)."""
+        with self.repository.database.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT 1 FROM director_events
+                WHERE run_id = ? AND chapter_id = ? AND event_type = 'committed'
+                LIMIT 1
+                """,
+                (run_id, chapter_id),
+            ).fetchone()
+        return row is not None
+
     def open_approval(self, run: dict[str, Any], result: DirectorStepResult) -> dict[str, Any]:
         """Park a manual run on the selected candidate awaiting author
         approval. No Canon change happens here — only the candidate row
@@ -620,23 +696,27 @@ class DirectorRunService:
             selected_candidate_id=result.selected_candidate_id,
             calls_made=result.calls_made,
         )
-        self._transition(
-            run["id"],
-            allowed=("running",),
-            target="awaiting_approval",
-            reason=None,
-        )
-        self._emit(
-            run["id"],
-            "awaiting_approval",
-            chapter_id=result.chapter_id,
-            chapter_number=self._chapter_number_for_step(run, result.chapter_id),
-            payload={
-                "candidate_id": result.selected_candidate_id,
-                "requested_count": result.requested_count,
-                "calls_made": result.calls_made,
-            },
-        )
+        if (
+            self.events.append_with_run_update(
+                run_id=run["id"],
+                event_type="awaiting_approval",
+                run_updates={
+                    "status": "awaiting_approval",
+                    "updated_at": _now(),
+                },
+                chapter_id=result.chapter_id,
+                chapter_number=self._chapter_number_for_step(run, result.chapter_id),
+                payload={
+                    "candidate_id": result.selected_candidate_id,
+                    "requested_count": result.requested_count,
+                    "calls_made": result.calls_made,
+                },
+                run_where="status = 'running'",
+                run_where_params=(),
+            )
+            is None
+        ):
+            raise DirectorRunStateError(run["id"], "changed_concurrently")
         return self.get_run(run["id"])
 
     def _chapter_number_for_step(self, run: dict[str, Any], chapter_id: str) -> int | None:
@@ -667,33 +747,47 @@ class DirectorRunService:
         chapter_number: int | None,
         reason_code: str,
         calls_made: int,
+        step_number: int | None = None,
     ) -> dict[str, Any]:
         """Record a paused step and park the run; ``reason_code`` lands in
-        both the step row and the ``paused`` event."""
-        step_number = self._next_step_number(run)
-        self._record_step(
-            run_id=run["id"],
-            step_number=step_number,
-            chapter_id=chapter_id or "",
-            status="paused",
-            reason_code=reason_code,
-            selected_candidate_id=None,
-            calls_made=calls_made,
-        )
-        updated = self._transition(
-            run["id"],
-            allowed=("running",),
-            target="paused",
-            reason=reason_code,
-        )
-        self._emit(
-            run["id"],
-            "paused",
-            chapter_id=chapter_id,
-            chapter_number=chapter_number,
-            payload={"reason": reason_code},
-        )
-        return updated
+        both the step row and the ``paused`` event.
+
+        The status flip and the ``paused`` event are written in one immediate
+        transaction (never a visible ``paused`` without its event). When the
+        caller already recorded the step row (the driver's stale-revision
+        path reuses its committed placeholder), pass its ``step_number`` to
+        skip the fresh insert.
+        """
+        if step_number is None:
+            step_number = self._next_step_number(run)
+            self._record_step(
+                run_id=run["id"],
+                step_number=step_number,
+                chapter_id=chapter_id or "",
+                status="paused",
+                reason_code=reason_code,
+                selected_candidate_id=None,
+                calls_made=calls_made,
+            )
+        if (
+            self.events.append_with_run_update(
+                run_id=run["id"],
+                event_type="paused",
+                run_updates={
+                    "status": "paused",
+                    "stop_reason": reason_code,
+                    "updated_at": _now(),
+                },
+                chapter_id=chapter_id,
+                chapter_number=chapter_number,
+                payload={"reason": reason_code},
+                run_where="status = 'running'",
+                run_where_params=(),
+            )
+            is None
+        ):
+            raise DirectorRunStateError(run["id"], "changed_concurrently")
+        return self.get_run(run["id"])
 
     def park_awaiting(self, run_id: str) -> dict[str, Any]:
         """Re-park a manual run on its existing pending approval (used after
@@ -702,17 +796,24 @@ class DirectorRunService:
         pending = run["pending_approval"]
         if pending is None:
             return run
-        updated = self._transition(
-            run_id, allowed=("running",), target="awaiting_approval", reason=None
-        )
-        self._emit(
-            run_id,
-            "awaiting_approval",
-            chapter_id=pending["chapter_id"],
-            chapter_number=pending["chapter_number"],
-            payload={"candidate_id": pending["candidate_id"]},
-        )
-        return updated
+        if (
+            self.events.append_with_run_update(
+                run_id=run_id,
+                event_type="awaiting_approval",
+                run_updates={
+                    "status": "awaiting_approval",
+                    "updated_at": _now(),
+                },
+                chapter_id=pending["chapter_id"],
+                chapter_number=pending["chapter_number"],
+                payload={"candidate_id": pending["candidate_id"]},
+                run_where="status = 'running'",
+                run_where_params=(),
+            )
+            is None
+        ):
+            raise DirectorRunStateError(run_id, "changed_concurrently")
+        return self.get_run(run_id)
 
     def finish_committed(
         self,
@@ -726,40 +827,42 @@ class DirectorRunService:
         The commit itself was performed (and is atomic) inside
         ``CreationService.accept_candidate``; this only updates the run's
         own ledger and fields, so a failure here can never corrupt Canon.
+
+        Ledger ordering: the ``committed`` and ``state_updated`` events are
+        durable before any status change, and the terminal ``completed``
+        event is written in the same immediate transaction as the
+        ``completed`` flip — a poller that sees the run finished is
+        guaranteed the full ledger. The driver pre-records this chapter's
+        step row before accepting (exactly-once restart guard), so when it
+        already exists it is reused, never re-inserted.
         """
-        step_number = self._next_step_number(run)
-        self._record_step(
-            run_id=run["id"],
-            step_number=step_number,
-            chapter_id=result.chapter_id,
-            status="committed",
-            reason_code="winner_selected",
-            selected_candidate_id=result.selected_candidate_id,
-            calls_made=result.calls_made,
-        )
+        run_id = run["id"]
+        step = self.has_committed_step(run_id, result.chapter_id)
+        if step is not None:
+            step_number = step["step_number"]
+            self._update_step_status(
+                run_id=run_id,
+                step_number=step_number,
+                status="committed",
+                reason_code="winner_selected",
+                selected_candidate_id=result.selected_candidate_id,
+            )
+        else:
+            step_number = self._next_step_number(run)
+            self._record_step(
+                run_id=run_id,
+                step_number=step_number,
+                chapter_id=result.chapter_id,
+                status="committed",
+                reason_code="winner_selected",
+                selected_candidate_id=result.selected_candidate_id,
+                calls_made=result.calls_made,
+            )
         completed = run["completed_chapters"] + 1
         finished = completed >= run["requested_chapters"]
-        now = _now()
-        with self.repository.database.transaction(immediate=True) as connection:
-            connection.execute(
-                """
-                UPDATE director_runs
-                SET status = ?, completed_chapters = ?, next_chapter_number = ?,
-                    stop_reason = NULL, updated_at = ?
-                WHERE id = ?
-                """,
-                (
-                    "completed" if finished else "running",
-                    completed,
-                    run["next_chapter_number"] + 1,
-                    now,
-                    run["id"],
-                ),
-            )
-        updated = self.get_run(run["id"])
         chapter_number = self._chapter_number_for_step(run, result.chapter_id)
         self._emit(
-            run["id"],
+            run_id,
             "committed",
             chapter_id=result.chapter_id,
             chapter_number=chapter_number,
@@ -777,19 +880,49 @@ class DirectorRunService:
             state_payload["version"] = applied_state.version
             state_payload["characters"] = len(applied_state.state.get("characters", []))
         self._emit(
-            run["id"],
+            run_id,
             "state_updated",
             chapter_id=result.chapter_id,
             chapter_number=chapter_number,
             payload=state_payload,
         )
+        now = _now()
         if finished:
-            self._emit(
-                run["id"],
-                "completed",
-                payload={"completed_chapters": completed, "requested_chapters": run["requested_chapters"]},
+            self.events.append_with_run_update(
+                run_id=run_id,
+                event_type="completed",
+                run_updates={
+                    "status": "completed",
+                    "completed_chapters": completed,
+                    "next_chapter_number": run["next_chapter_number"] + 1,
+                    "stop_reason": None,
+                    "updated_at": now,
+                },
+                payload={
+                    "completed_chapters": completed,
+                    "requested_chapters": run["requested_chapters"],
+                },
             )
-        return updated
+        else:
+            # No terminal event accompanies a mid-run flip back to running;
+            # the committed/state_updated events are already durable, so a
+            # plain immediate status UPDATE cannot race the ledger.
+            with self.repository.database.transaction(immediate=True) as connection:
+                connection.execute(
+                    """
+                    UPDATE director_runs
+                    SET status = 'running', completed_chapters = ?,
+                        next_chapter_number = ?, stop_reason = NULL, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        completed,
+                        run["next_chapter_number"] + 1,
+                        now,
+                        run_id,
+                    ),
+                )
+        return self.get_run(run_id)
 
     def on_candidate_decision(
         self,
@@ -822,23 +955,6 @@ class DirectorRunService:
             )
             completed = run["completed_chapters"] + 1
             finished = completed >= run["requested_chapters"]
-            with self.repository.database.transaction(immediate=True) as connection:
-                connection.execute(
-                    """
-                    UPDATE director_runs
-                    SET status = ?, completed_chapters = ?, next_chapter_number = ?,
-                        stop_reason = NULL, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        "completed" if finished else "running",
-                        completed,
-                        run["next_chapter_number"] + 1,
-                        _now(),
-                        run_id,
-                    ),
-                )
-            updated = self.get_run(run_id)
             chapter_number = pending["chapter_number"]
             self._emit(
                 run_id,
@@ -866,16 +982,48 @@ class DirectorRunService:
                     ),
                 },
             )
+            now = _now()
             if finished:
-                self._emit(
-                    run_id,
-                    "completed",
+                # Terminal flip + completed event are one durable unit.
+                self.events.append_with_run_update(
+                    run_id=run_id,
+                    event_type="completed",
+                    run_updates={
+                        "status": "completed",
+                        "completed_chapters": completed,
+                        "next_chapter_number": run["next_chapter_number"] + 1,
+                        "stop_reason": None,
+                        "updated_at": now,
+                    },
                     payload={
                         "completed_chapters": completed,
                         "requested_chapters": run["requested_chapters"],
                     },
+                    run_where="status = 'awaiting_approval'",
+                    run_where_params=(),
                 )
-            return updated
+            else:
+                # No terminal event accompanies the flip back to running;
+                # committed/state_updated are already durable.
+                with self.repository.database.transaction(
+                    immediate=True
+                ) as connection:
+                    connection.execute(
+                        """
+                        UPDATE director_runs
+                        SET status = 'running', completed_chapters = ?,
+                            next_chapter_number = ?, stop_reason = NULL,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            completed,
+                            run["next_chapter_number"] + 1,
+                            now,
+                            run_id,
+                        ),
+                    )
+            return self.get_run(run_id)
 
         # Rejected: mark the step, arm the run to regenerate the same chapter.
         self._update_step_status(

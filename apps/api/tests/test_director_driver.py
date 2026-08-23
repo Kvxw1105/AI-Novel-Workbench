@@ -367,6 +367,162 @@ def test_driver_restart_recovery_rearms_stranded_run(tmp_path: Path):
     assert sum(1 for e in events if e["event_type"] == "committed") == 2
 
 
+def test_driver_cancel_terminal_event_is_atomic_with_status(tmp_path, monkeypatch):
+    """A live-run cancel lands at a safe chapter boundary and the terminal
+    status is never observable without its event: the moment a poller sees
+    ``cancelled``, the ledger already carries the ``cancelled`` event (same
+    immediate transaction) and ``last_event_sequence`` agrees with the ledger.
+    No sleeps: everything is reached by polling to the true condition."""
+    import os
+
+    monkeypatch.setenv("NOVEL_WORKBENCH_STREAM_DELAY", "0.15")
+    with create_driver_client(tmp_path) as client:
+        project = create_project(client)
+        install_evaluator(client, [eval_result(PASS, 0.9)] * 100)
+        run = start_run(client, project["id"], chapter_count=3)
+
+        response = client.post(f"/api/director-runs/{run['id']}/cancel")
+        assert response.status_code == 200
+        body = response.json()
+        if body["status"] == "running":
+            # Live driver: cancel is a boundary request applied between
+            # chapters; the terminal flip happens later, at the boundary.
+            assert body["stop_request"] == "cancel"
+            final = wait_run_status(client, run["id"], "cancelled")
+        else:
+            assert body["status"] == "cancelled"
+            final = body
+
+        events = fetch_events(client, run["id"], after=0)
+        types = [event["event_type"] for event in events]
+        assert types[-1] == "cancelled"  # terminal event closes the ledger
+        assert "pause_requested" in types  # the boundary request was recorded
+        assert types.count("cancelled") == 1
+        # Terminal visibility implies the full, contiguous ledger and cursor
+        # agreement — a poller can never observe cancelled without its event.
+        assert final["last_event_sequence"] == len(events)
+        assert [event["sequence"] for event in events] == list(
+            range(1, len(events) + 1)
+        )
+        assert (
+            events[-1]["payload"]["completed_chapters"]
+            == final["completed_chapters"]
+        )
+
+
+def test_driver_carry_forward_after_crash_window_is_idempotent(tmp_path):
+    """Crash in the accept→finish window: Canon was committed (candidate
+    accepted) and the pre-accept step placeholder was recorded, but the
+    ledger/cursor work never ran. A fresh driver on boot must carry the run
+    forward exactly once from that state — same chapter, no regeneration,
+    no duplicate commit events, contiguous ledger."""
+    from novel_workbench.director_driver import DirectorDriver
+    from novel_workbench.director_run_service import DirectorRunService
+    from novel_workbench.director_service import DirectorService
+    from novel_workbench.repository import NovelRepository
+    from novel_workbench.service import CreationService, DeterministicModelAdapter
+    from novel_workbench.state_service import StateService
+
+    database = tmp_path / "carry.db"
+    repository = NovelRepository(database)
+    model_adapter = DeterministicModelAdapter()
+    state_service = StateService(repository)
+    creation = CreationService(repository, model_adapter, state_service=state_service)
+    creation.evaluator = _scripted_pass_evaluator()
+    director = DirectorService(creation_service=creation, state_service=state_service)
+    run_service = DirectorRunService(repository, director)
+
+    project = repository.create_project(title="结转", premise="信号", genre="悬疑")
+    run = run_service.create_run(
+        project_id=project.id,
+        chapter_count=1,
+        instruction="推进",
+        mode="auto",
+        candidate_count=2,
+        min_overall_score=0.6,
+        max_provider_calls_per_chapter=2,
+        reject_on_warn=False,
+    )
+    run_id = run["id"]
+    chapter = project.chapters[0]
+
+    # Mirror driver._loop's accept window (generate + judge → pre-record the
+    # committed step placeholder → accept the winner), then crash before the
+    # ledger/cursor work: Canon committed, events still only run_started.
+    result = director.manual_step(
+        chapter_id=chapter.id,
+        instruction=run["instruction"],
+        mode="auto",
+        candidate_count=2,
+        min_overall_score=0.6,
+        max_provider_calls=2,
+        reject_on_warn=False,
+    )
+    assert result.selected_candidate_id is not None
+    step_number = run_service._next_step_number(run_service.get_run(run_id))
+    run_service._record_step(
+        run_id=run_id,
+        step_number=step_number,
+        chapter_id=chapter.id,
+        status="committed",
+        reason_code="winner_selected",
+        selected_candidate_id=result.selected_candidate_id,
+        calls_made=result.calls_made,
+    )
+    accept, _applied, _note = director._accept_winner(result.selected_candidate_id)
+    assert accept.chapter.revision == 1
+
+    # Fail the process here: the run is stranded 'advancing' with the cursor
+    # still at run_started, but Canon is already committed.
+    with repository.database.transaction() as connection:
+        connection.execute(
+            "UPDATE director_runs SET status = 'advancing' WHERE id = ?", (run_id,)
+        )
+    assert run_service.has_committed_step(run_id, chapter.id) is not None
+    assert run_service.chapter_has_accepted_candidate(chapter.id)
+    assert not run_service.has_committed_event(run_id, chapter.id)
+
+    # A fresh process boots: the supervisor re-arms the zombie and the driver
+    # picks the committed step + accepted candidate up via carry-forward.
+    driver = DirectorDriver(
+        repository=repository,
+        creation_service=creation,
+        state_service=state_service,
+        run_service=run_service,
+        director_service=director,
+    )
+    driver.start()
+
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        current = run_service.get_run(run_id)
+        if current["status"] == "completed":
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError("carried-forward run did not complete")
+
+    assert current["completed_chapters"] == 1
+    assert current["next_chapter_number"] == 2
+    events = run_service.events.list_after(run_id, after_sequence=0, limit=10_000)
+    sequences = [event["sequence"] for event in events]
+    assert sequences == list(range(1, len(events) + 1))
+    assert current["last_event_sequence"] == len(events)
+    committed = [e for e in events if e["event_type"] == "committed"]
+    assert len(committed) == 1  # exactly once — carry-forward is idempotent
+    assert committed[0]["chapter_id"] == chapter.id
+    assert run_service.has_committed_event(run_id, chapter.id)
+    # Canon was not regenerated or re-accepted: the original 2-candidate
+    # batch is untouched and exactly one of them is accepted.
+    items = repository.list_candidates(chapter.id)
+    assert len(items) == 2
+    accepted = [item for item in items if item.candidate.status == "accepted"]
+    assert len(accepted) == 1
+    current_chapter = repository.get_chapter(chapter.id)
+    assert current_chapter.revision == 1
+    assert current_chapter.canon_text.endswith("记进了腕表。")
+
+
 def _scripted_pass_evaluator():
     from test_director_step import ScriptedEvaluator
 
