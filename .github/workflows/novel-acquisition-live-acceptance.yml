@@ -33,8 +33,8 @@ jobs:
         run: |
           mkdir -p artifacts
           novel-acquire verify-live \
-            spirit://guidaye/kongbu-654 \
-            spirit://hetushu/5763 \
+            spirit://kunnu/hongloumeng \
+            spirit://quanben5/sidamingzhu \
             --ack-authorized \
             --min-chapters 2 \
             --output ./live-verification-data \
