@@ -1,0 +1,30 @@
+{
+  "schema_version": "1.0",
+  "kind": "live-spirit-mvp-acceptance",
+  "observed_at": "2026-08-30T19:37:25.392153+00:00",
+  "status": "PASS",
+  "minimum_sources": 2,
+  "minimum_chapters_per_source": 2,
+  "results": [
+    {
+      "status": "PASS",
+      "book_dir": "/home/runner/work/AI-Novel-Workbench/AI-Novel-Workbench/live-verification-data/book-ffde4e3ce349",
+      "title": "屠神噬魔",
+      "chapter_count": 2,
+      "adapter": "spirit-novel-downloader",
+      "raw_fidelity": "upstream-saved-html",
+      "errors": [],
+      "source": "spirit://n17k/1318165"
+    },
+    {
+      "status": "PASS",
+      "book_dir": "/home/runner/work/AI-Novel-Workbench/AI-Novel-Workbench/live-verification-data/book-d4d506e0f66f",
+      "title": "四大名著",
+      "chapter_count": 2,
+      "adapter": "spirit-novel-downloader",
+      "raw_fidelity": "upstream-saved-html",
+      "errors": [],
+      "source": "spirit://quanben5/sidamingzhu"
+    }
+  ]
+}
