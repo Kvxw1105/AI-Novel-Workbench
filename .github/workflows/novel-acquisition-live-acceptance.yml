@@ -1,0 +1,51 @@
+name: Novel Acquisition Live Acceptance
+
+on:
+  push:
+    branches:
+      - novel-acquisition-live-acceptance
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  live-acceptance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Prepare isolated acquisition core
+        run: |
+          rm -rf /tmp/novel-acquisition-core
+          mkdir -p /tmp/novel-acquisition-core
+          unzip -q acceptance/novel-acquisition-core-v0.2.1.zip -d /tmp/novel-acquisition-core
+          python -m pip install --upgrade pip
+          python -m pip install /tmp/novel-acquisition-core
+          python -m pip install novel-downloader-spiritlhl
+
+      - name: Run two-site live MVP acceptance
+        run: |
+          mkdir -p artifacts
+          novel-acquire verify-live \
+            spirit://guidaye/kongbu-654 \
+            spirit://hetushu/5763 \
+            --ack-authorized \
+            --min-chapters 2 \
+            --output ./live-verification-data \
+            --report ./artifacts/live-verification-report.json
+
+      - name: Upload acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: novel-acquisition-live-acceptance
+          path: |
+            artifacts/live-verification-report.json
+            live-verification-data/**/manifest.json
+          if-no-files-found: warn
