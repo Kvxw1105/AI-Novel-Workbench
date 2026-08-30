@@ -33,7 +33,7 @@ jobs:
         run: |
           mkdir -p artifacts
           novel-acquire verify-live \
-            spirit://kunnu/hongloumeng \
+            spirit://n17k/1318165 \
             spirit://quanben5/sidamingzhu \
             --ack-authorized \
             --min-chapters 2 \
