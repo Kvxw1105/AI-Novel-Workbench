@@ -1,0 +1,74 @@
+{
+  "book_id": "book-ffde4e3ce349",
+  "title": "屠神噬魔",
+  "author": "紫辰风",
+  "source": {
+    "adapter": "spirit-novel-downloader",
+    "locator": "spirit://n17k/1318165",
+    "source_id": null,
+    "fetched_at": "2026-08-30T19:37:23.387032+00:00"
+  },
+  "chapters": [
+    {
+      "index": 1,
+      "title": "境界，武技，丹药武器划分",
+      "text": "境界划分：后天，先天，人灵 地灵，天灵，圣王，圣皇， 圣尊，灵神（魔神)\n功法武技：日，月，星，辰是个大级别，每个级别分为下品，中品，高品，巅峰\n武器：日，月，星，辰是个大级别，每个级别分为下品，中品，高品，巅峰\n丹药：一级，二级……至九级\n魔兽级别：一级，二级……至九级",
+      "source": {
+        "adapter": "spirit-novel-downloader",
+        "locator": "/chapter/1318165/20968419.html",
+        "source_id": "20968419",
+        "fetched_at": "2026-08-30T19:37:23.387032+00:00"
+      },
+      "raw_ref": "raw/2257e6b3d54e86d7087221ac60b1b73b14ac4eaf026f5b9b66941652aa88a2b7.html",
+      "source_sha256": "2257e6b3d54e86d7087221ac60b1b73b14ac4eaf026f5b9b66941652aa88a2b7",
+      "metadata": {
+        "volume": "作品相关"
+      }
+    },
+    {
+      "index": 2,
+      "title": "跪求收藏",
+      "text": "看本书的兄弟姐妹们，小弟跪求收藏，跪求鲜花，本书早已经通过签约，只是由于一些原因，还需要一个月后我才能够寄合同过去，我已经跟编辑老大商量好了！大家请放心，绝对不会断更，看见我的连续更新天数大家就可以相信人品。\n虽然每天的点击量很高，可是收藏的人数却很少，小弟跪求大家点击一下那个加入书架，把这本书给收藏了，小弟绝对会保证这本书的质量，一定保证让大家看的爽！\n希望大家能够多多支持，没事送朵小花啊啥的！\n小弟跪求兄弟姐妹们的支持，码字不易，特别我还是那种千字一小时的手残党！\n如果大家觉得看的还不错，小弟厚颜跪求支持一个，求收藏，求鲜花！求收藏啊求收藏啊求收藏啊求收藏啊求收藏！",
+      "source": {
+        "adapter": "spirit-novel-downloader",
+        "locator": "/chapter/1318165/21338907.html",
+        "source_id": "21338907",
+        "fetched_at": "2026-08-30T19:37:23.387032+00:00"
+      },
+      "raw_ref": "raw/bf386454da1f913ec49b3bc6937d6f9a25b1589ea797725e59daca290fd23d21.html",
+      "source_sha256": "bf386454da1f913ec49b3bc6937d6f9a25b1589ea797725e59daca290fd23d21",
+      "metadata": {
+        "volume": "作品相关"
+      }
+    }
+  ],
+  "metadata": {
+    "upstream": "spiritLHLS/novel-downloader",
+    "upstream_site": "n17k",
+    "upstream_book_id": "1318165",
+    "upstream_raw_fidelity": "upstream-saved-html",
+    "upstream_chapter_count": 2,
+    "chapter_count": 2,
+    "schema_version": "1.1",
+    "raw_assets": [
+      {
+        "name": "spirit-book-info",
+        "raw_ref": "raw/assets/ee4d740129bcb55842d6be0749d1e8e6526fb81da2a72b8bf49b4e1e688485c9.json",
+        "source_sha256": "ee4d740129bcb55842d6be0749d1e8e6526fb81da2a72b8bf49b4e1e688485c9",
+        "locator": "/tmp/novel-acq-spirit-ic9bukom/raw_data/n17k/1318165/book_info.raw.json"
+      },
+      {
+        "name": "spirit-full-book-info",
+        "raw_ref": "raw/assets/f4a3a8bf9c60ac8196f5b1883f8b805bbdbbc781edb993711a11b73443b985da.json",
+        "source_sha256": "f4a3a8bf9c60ac8196f5b1883f8b805bbdbbc781edb993711a11b73443b985da",
+        "locator": "/tmp/novel-acq-spirit-ic9bukom/raw_data/n17k/1318165/book_info.full.raw.json"
+      },
+      {
+        "name": "spirit-run-manifest",
+        "raw_ref": "raw/assets/65ac6449dc709cc4e524b8710c5b297c9e3ec5ef74d1a134a53049f099f6a53b.json",
+        "source_sha256": "65ac6449dc709cc4e524b8710c5b297c9e3ec5ef74d1a134a53049f099f6a53b",
+        "locator": "/tmp/novel-acq-spirit-ic9bukom/spirit-run.json"
+      }
+    ]
+  }
+}
