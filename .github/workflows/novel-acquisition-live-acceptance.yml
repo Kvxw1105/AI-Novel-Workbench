@@ -25,11 +25,8 @@ jobs:
 
       - name: Prepare isolated acquisition core
         run: |
-          rm -rf /tmp/novel-acquisition-core
-          mkdir -p /tmp/novel-acquisition-core
-          unzip -q acceptance/novel-acquisition-core-v0.2.1.zip -d /tmp/novel-acquisition-core
           python -m pip install --upgrade pip
-          python -m pip install /tmp/novel-acquisition-core
+          python -m pip install acceptance/novel_acquisition_core-0.2.1-py3-none-any.whl
           python -m pip install novel-downloader-spiritlhl
 
       - name: Run two-site live MVP acceptance
