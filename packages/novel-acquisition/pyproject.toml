@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "novel-acquisition"
+version = "1.0.0"
+description = "Book-name-first novel acquisition product with canonical and human-readable exports."
+requires-python = ">=3.11"
+dependencies = [
+  "requests>=2.31",
+]
+
+[project.scripts]
+novel-acquire = "novel_acquisition.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
