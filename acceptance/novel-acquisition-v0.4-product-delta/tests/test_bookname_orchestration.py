@@ -128,7 +128,7 @@ class BookNameAcquisitionServiceTest(unittest.TestCase):
                 author="测试作者",
                 candidate_id_value="demo-a:book-42",
                 output_root=output_root,
-                formats=["md", "txt"],
+                formats=["md"],
             )
 
             self.assertEqual(result.status, "completed")
@@ -141,7 +141,7 @@ class BookNameAcquisitionServiceTest(unittest.TestCase):
             self.assertTrue(Path(result.canonical_exports["txt"]).is_file())
             self.assertTrue(Path(result.manifest_path).is_absolute())
 
-        self.assertEqual(factory.calls[0]["human_formats"], ["txt"])
+        self.assertEqual(factory.calls[0]["human_formats"], [])
 
     def test_ambiguous_candidates_do_not_start_acquisition(self) -> None:
         service, factory = self.make_service(FakeBookAdapter())
@@ -186,6 +186,22 @@ class BookNameAcquisitionServiceTest(unittest.TestCase):
         self.assertEqual(result.selected_candidate["candidate_id"], "demo-a:book-42")
         self.assertEqual(len(result.candidates), 2)
         self.assertIn("source unavailable", result.error)
+
+    def test_missing_requested_human_export_is_reported_after_canonical_save(self) -> None:
+        service, _ = self.make_service(FakeBookAdapter())
+        with tempfile.TemporaryDirectory() as temporary:
+            result = service.get(
+                "测试长篇",
+                candidate_id_value="demo-a:book-42",
+                output_root=Path(temporary),
+                formats=["epub"],
+            )
+
+            self.assertEqual(result.status, "failed")
+            self.assertEqual(result.stage, "exporting")
+            self.assertTrue(Path(result.manifest_path).is_file())
+            self.assertTrue(Path(result.canonical_exports["md"]).is_file())
+            self.assertIn("epub", result.error)
 
     def test_rights_unknown_does_not_block_acquisition_attempt(self) -> None:
         service, factory = self.make_service(FakeBookAdapter())

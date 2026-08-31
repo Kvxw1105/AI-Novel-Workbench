@@ -191,6 +191,29 @@ class BookNameAcquisitionService:
                 "md": str((book_dir / "exports" / "full.md").resolve()),
                 "txt": str((book_dir / "exports" / "full.txt").resolve()),
             }
+            resource_exports = _existing_resource_exports(manifest)
+            missing_formats = [
+                format_name
+                for format_name in human_formats
+                if not resource_exports.get(format_name)
+            ]
+            if missing_formats:
+                return BookNameAcquisitionResult(
+                    status="failed",
+                    stage="exporting",
+                    query=query,
+                    candidates=resolution.candidates,
+                    selected_candidate=selected,
+                    reason=resolution.reason,
+                    manifest_path=str(manifest_path),
+                    canonical_exports=canonical_exports,
+                    resource_exports=resource_exports,
+                    discovery_errors=list(discovery_errors),
+                    error=(
+                        "Spirit did not produce requested resource format(s): "
+                        + ", ".join(missing_formats)
+                    ),
+                )
             return BookNameAcquisitionResult(
                 status="completed",
                 stage="completed",
@@ -200,7 +223,7 @@ class BookNameAcquisitionService:
                 reason=resolution.reason,
                 manifest_path=str(manifest_path),
                 canonical_exports=canonical_exports,
-                resource_exports=_existing_resource_exports(manifest),
+                resource_exports=resource_exports,
                 discovery_errors=list(discovery_errors),
             )
         except Exception as exc:
