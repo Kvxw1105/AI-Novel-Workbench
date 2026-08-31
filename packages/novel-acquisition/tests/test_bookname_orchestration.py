@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -137,11 +138,16 @@ class AcquisitionFactory:
 
 
 class BookNameAcquisitionServiceTest(unittest.TestCase):
-    def make_service(self, adapter: AcquisitionAdapter):
+    @staticmethod
+    def _offline_mirror_fallback(query, *, raw_root, title_hint=""):
+        raise RuntimeError("mirror fallback disabled in unit tests")
+
+    def make_service(self, adapter: AcquisitionAdapter, mirror_fallback=None):
         factory = AcquisitionFactory(adapter)
         service = BookNameAcquisitionService(
             discovery_service=DiscoveryService([FakeDiscoveryProvider()]),
             acquisition_service_factory=factory,
+            mirror_fallback=mirror_fallback or self._offline_mirror_fallback,
         )
         return service, factory
 
@@ -213,6 +219,46 @@ class BookNameAcquisitionServiceTest(unittest.TestCase):
         self.assertEqual(result.selected_candidate["candidate_id"], "demo-a:book-42")
         self.assertEqual(len(result.candidates), 1)
         self.assertIn("source unavailable", result.error)
+        self.assertIn("mirror fallback also failed", result.error)
+
+    def test_engine_failure_falls_back_to_mirror_delivery_with_warning(self) -> None:
+        def working_mirror_fallback(query, *, raw_root, title_hint=""):
+            return (
+                AdapterBook(
+                    title=title_hint or query,
+                    author="镜像作者",
+                    source_locator="mirror://testmirror/12/3456",
+                    chapters=[
+                        RawChapter(
+                            index=1,
+                            title="第一章 镜像",
+                            raw_bytes=b"mirror-chapter",
+                            raw_extension="txt",
+                            text="镜像正文",
+                            locator="https://mirror.invalid/12/3456/9001.html",
+                            source_id="9001",
+                        ),
+                    ],
+                    metadata={"upstream": "mirror-framework"},
+                ),
+                object(),
+            )
+
+        service, _ = self.make_service(FailingBookAdapter(), mirror_fallback=working_mirror_fallback)
+        with tempfile.TemporaryDirectory() as temporary:
+            result = service.get(
+                "测试长篇",
+                candidate_id_value="demo-a:book-42",
+                output_root=Path(temporary),
+                formats=["md"],
+            )
+
+            self.assertEqual(result.status, "completed")
+            self.assertTrue(Path(result.manifest_path).is_file())
+            self.assertTrue(any("镜像" in warning for warning in result.warnings))
+            manifest = json.loads(Path(result.manifest_path).read_text(encoding="utf-8"))
+            self.assertEqual(manifest["source"]["adapter"], "mirror-web")
+            self.assertIn("镜像正文", (Path(result.manifest_path).parent / "exports" / "full.txt").read_text(encoding="utf-8"))
 
     def test_missing_requested_human_export_is_reported_after_canonical_save(self) -> None:
         service, _ = self.make_service(FakeBookAdapter())

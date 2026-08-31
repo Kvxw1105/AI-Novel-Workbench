@@ -9,4 +9,6 @@ build/
 smoke-out/
 full-out/
 quick_raw/
+mirror-raw/
+live-out/
 *.log

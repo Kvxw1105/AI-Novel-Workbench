@@ -6,6 +6,7 @@ from .adapters import (
     AcquisitionAdapter,
     GenericWebPageAdapter,
     LocalPathAdapter,
+    MirrorWebAdapter,
     SpiritCachePathAdapter,
     SpiritNovelDownloaderAdapter,
 )
@@ -19,6 +20,7 @@ class AcquisitionService:
             SpiritCachePathAdapter(),
             LocalPathAdapter(),
             SpiritNovelDownloaderAdapter(strict=False),
+            MirrorWebAdapter(raw_root=output_root / "mirror-raw"),
             GenericWebPageAdapter(),
         ]
         self.store = BookStore(output_root)

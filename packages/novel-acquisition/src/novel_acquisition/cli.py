@@ -2,10 +2,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
+from .adapters import (
+    GenericWebPageAdapter,
+    LocalPathAdapter,
+    MirrorWebAdapter,
+    SpiritCachePathAdapter,
+    SpiritNovelDownloaderAdapter,
+)
 from .discovery import DiscoveryService
+from .mirror import MIRROR_SITES, doctor_report, search_mirror, live_sites
 from .orchestration import BookNameAcquisitionResult, BookNameAcquisitionService
 from .service import AcquisitionService
 from .verification import verify_live_sources
@@ -21,6 +30,11 @@ def build_parser() -> argparse.ArgumentParser:
     search.add_argument("--limit", type=int, default=20, help="Maximum total results")
     search.add_argument("--site-limit", type=int, default=10, help="Maximum results per site")
     search.add_argument("--timeout", type=float, default=5.0, help="Per-site upstream search timeout")
+    search.add_argument(
+        "--mirror",
+        action="store_true",
+        help="Also query the registered mirror sites and merge their candidates",
+    )
 
     get = sub.add_parser(
         "get",
@@ -48,9 +62,20 @@ def build_parser() -> argparse.ArgumentParser:
     get.add_argument("--timeout", type=float, default=5.0, help="Per-site discovery timeout")
     get.add_argument("--json", action="store_true", help="Emit only machine-readable result JSON on stdout")
 
-    ingest = sub.add_parser("ingest", help="Acquire a local source, public HTML page, Spirit cache, or spirit:// locator")
+    ingest = sub.add_parser("ingest", help="Acquire a local source, public HTML page, Spirit cache, mirror:// locator, or spirit:// locator")
     ingest.add_argument("source")
     ingest.add_argument("--output", default="./data", help="Output root directory")
+
+    update = sub.add_parser(
+        "update",
+        help="Refresh an already-acquired book: fetch new chapters (resume) and rebuild manifest/exports",
+    )
+    update.add_argument("manifest", help="Path to the book's manifest.json")
+    update.add_argument("--json", action="store_true", help="Emit machine-readable update JSON")
+
+    doctor = sub.add_parser("doctor", help="Probe mirror sites and check engine availability")
+    doctor.add_argument("--json", action="store_true", help="Emit machine-readable doctor JSON")
+    doctor.add_argument("--timeout", type=float, default=8.0, help="Per-site probe timeout")
 
     inspect_cmd = sub.add_parser("inspect", help="Print a compact summary of a manifest.json")
     inspect_cmd.add_argument("manifest")
@@ -116,6 +141,57 @@ def _get_exit_code(result: BookNameAcquisitionResult) -> int:
     return 1
 
 
+def _mirror_candidate_sort_key(item: dict, query: str) -> tuple:
+    wanted = query.replace(" ", "")
+    title = str(item.get("title") or "").replace(" ", "")
+    book_id = str(item.get("book_id") or "")
+    path_digits = len(re.sub(r"\D", "", book_id))
+    return (
+        -int(title == wanted),
+        -int(book_id.startswith(wanted)),
+        0 if not item.get("has_title_suffix") else 1,
+        path_digits,
+        title,
+    )
+
+
+def _merge_mirror_results(query: str, payload: dict, limit: int) -> dict:
+    """Append mirror candidates to a discovery payload when mirrors are requested
+    or the upstream search came back empty."""
+    existing_locators = {item.get("acquisition_locator") for item in payload["results"]}
+    mirrors = live_sites(MIRROR_SITES, timeout=8.0)
+    for site in mirrors:
+        try:
+            matches = search_mirror(site, query, limit=5)
+        except Exception:  # noqa: BLE001 - mirror search is best-effort
+            continue
+        for match in matches:
+            if match["acquisition_locator"] in existing_locators:
+                continue
+            existing_locators.add(match["acquisition_locator"])
+            payload["results"].append(
+                {
+                    "title": match["title"],
+                    "site": f"mirror:{site.key}",
+                    "book_id": match["book_path"].strip("/"),
+                    "author": match.get("author", ""),
+                    "url": match["url"],
+                    "rights_status": "unknown",
+                    "access_status": "unknown",
+                    "acquisition_locator": match["acquisition_locator"],
+                    "provider": "mirror-framework",
+                    "latest_chapter": match.get("latest_chapter", ""),
+                    "status": match.get("status", ""),
+                    "has_title_suffix": match.get("has_title_suffix", False),
+                }
+            )
+    payload["results"].sort(key=lambda item: _mirror_candidate_sort_key(item, query))
+    if limit:
+        payload["results"] = payload["results"][: max(1, limit)]
+    payload["result_count"] = len(payload["results"])
+    return payload
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -127,6 +203,8 @@ def main(argv: list[str] | None = None) -> int:
             per_site_limit=max(1, args.site_limit),
             timeout=max(0.1, args.timeout),
         )
+        if args.mirror or not payload["results"]:
+            payload = _merge_mirror_results(args.query, payload, max(1, args.limit))
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0 if payload["results"] else (1 if payload["errors"] else 0)
     if args.command == "get":
@@ -152,6 +230,72 @@ def main(argv: list[str] | None = None) -> int:
         service = AcquisitionService(Path(args.output))
         path = service.ingest(args.source)
         print(path)
+        return 0
+    if args.command == "update":
+        manifest_path = Path(args.manifest).resolve()
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        book_dir = manifest_path.parent
+        output_root = book_dir.parent
+        locator = str((manifest.get("source") or {}).get("locator") or "")
+        if not locator:
+            print(json.dumps({"status": "failed", "error": f"manifest has no source locator: {manifest_path}"}, ensure_ascii=False))
+            return 1
+        old_count = int((manifest.get("metadata") or {}).get("chapter_count") or len(manifest.get("chapters") or []))
+        title = str(manifest.get("title") or "")
+        author = str(manifest.get("author") or "") if manifest.get("author") else ""
+        if locator.startswith("mirror://"):
+            metadata = manifest.get("metadata") or {}
+            recorded_raw_root = str(metadata.get("mirror_raw_root") or "").strip()
+            raw_root = Path(recorded_raw_root) if recorded_raw_root else output_root / "mirror-raw"
+            service = AcquisitionService(
+                output_root,
+                adapters=[
+                    SpiritCachePathAdapter(),
+                    LocalPathAdapter(),
+                    MirrorWebAdapter(raw_root=raw_root, title=title, author=author),
+                    GenericWebPageAdapter(),
+                ],
+            )
+        else:
+            service = AcquisitionService(output_root)
+        new_dir = service.ingest(locator)
+        new_manifest = json.loads((new_dir / "manifest.json").resolve().read_text(encoding="utf-8"))
+        new_count = int((new_manifest.get("metadata") or {}).get("chapter_count") or len(new_manifest.get("chapters") or []))
+        payload = {
+            "status": "updated" if new_count > old_count else "current",
+            "title": title,
+            "locator": locator,
+            "previous_chapter_count": old_count,
+            "chapter_count": new_count,
+            "added_chapters": max(0, new_count - old_count),
+            "manifest": str((new_dir / "manifest.json").resolve()),
+            "exports": {
+                "md": str((new_dir / "exports" / "full.md").resolve()),
+                "txt": str((new_dir / "exports" / "full.txt").resolve()),
+            },
+        }
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"已更新：{title}（{old_count} → {new_count} 章，新增 {payload['added_chapters']} 章）")
+            print(f"  manifest: {payload['manifest']}")
+            print(f"  md: {payload['exports']['md']}")
+            print(f"  txt: {payload['exports']['txt']}")
+        return 0
+    if args.command == "doctor":
+        report = doctor_report(timeout=max(1.0, args.timeout))
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            for item in report["mirrors"]:
+                state = "存活" if item["alive"] else "不可达"
+                detail = f"HTTP {item['http_status']} {item['latency_ms']}ms" if item["alive"] else (item.get("error") or "无响应")
+                print(f"  镜像 {item['site']:<12} {state}  {item['base_url']}  ({detail})")
+            engine = report["spirit_engine"]
+            state = "已安装" if engine["installed"] else "未安装"
+            print(f"  引擎 spirit-novel-downloader  {state}")
+            if not engine["installed"]:
+                print(f"  安装提示：{engine['install_hint']}")
         return 0
     if args.command == "inspect":
         payload = json.loads(Path(args.manifest).read_text(encoding="utf-8"))

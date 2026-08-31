@@ -4,9 +4,6 @@ import io
 import json
 import re
 import sqlite3
-import subprocess
-import sys
-import tempfile
 import zipfile
 from collections.abc import Sequence
 from pathlib import Path

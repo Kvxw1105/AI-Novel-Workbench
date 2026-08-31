@@ -9,10 +9,12 @@ from typing import Any
 from .adapters import (
     GenericWebPageAdapter,
     LocalPathAdapter,
+    MirrorWebAdapter,
     SpiritCachePathAdapter,
     SpiritNovelDownloaderAdapter,
 )
 from .discovery import DiscoveryService
+from .mirror import acquire_with_failover
 from .resolution import resolve_candidates
 from .service import AcquisitionService
 
@@ -57,9 +59,29 @@ def _default_acquisition_service_factory(
                 export_formats=human_formats,
                 export_output_dir=resource_output_dir,
             ),
+            MirrorWebAdapter(
+                raw_root=output_root / "mirror-raw",
+                max_chapters=max_chapters,
+            ),
             GenericWebPageAdapter(),
         ],
     )
+
+
+def _skipped_chapter_warnings(manifest: dict[str, Any]) -> list[str]:
+    metadata = manifest.get("metadata")
+    if not isinstance(metadata, dict):
+        return []
+    skipped = metadata.get("upstream_skipped")
+    if not isinstance(skipped, dict) or not skipped:
+        return []
+    warnings: list[str] = []
+    for reason, ids in skipped.items():
+        if isinstance(ids, list) and ids:
+            preview = ", ".join(str(item) for item in ids[:5])
+            suffix = f" ... 共{len(ids)}章" if len(ids) > 5 else ""
+            warnings.append(f"缺章（{reason}）：{preview}{suffix}")
+    return warnings
 
 
 def _requested_human_formats(formats: Sequence[str]) -> list[str]:
@@ -98,11 +120,13 @@ class BookNameAcquisitionService:
         *,
         discovery_service: DiscoveryService | None = None,
         acquisition_service_factory: AcquisitionServiceFactory | None = None,
+        mirror_fallback: Callable[..., Any] | None = None,
     ) -> None:
         self.discovery_service = discovery_service or DiscoveryService()
         self.acquisition_service_factory = (
             acquisition_service_factory or _default_acquisition_service_factory
         )
+        self.mirror_fallback = mirror_fallback or acquire_with_failover
 
     def get(
         self,
@@ -183,14 +207,8 @@ class BookNameAcquisitionService:
             root / "resources" / str(selected["candidate_id"]).replace(":", "-")
         )
         human_formats = _requested_human_formats(formats)
-        try:
-            acquisition_service = self.acquisition_service_factory(
-                output_root=root,
-                human_formats=human_formats,
-                max_chapters=max(0, max_chapters),
-                resource_output_dir=resource_output_dir,
-            )
-            book_dir = acquisition_service.ingest(str(selected["acquisition_locator"]))
+
+        def _finalize(book_dir: Path, *, extra_warnings: list[str]) -> BookNameAcquisitionResult:
             manifest_path = (book_dir / "manifest.json").resolve()
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             canonical_exports = {
@@ -203,12 +221,13 @@ class BookNameAcquisitionService:
                 for format_name in human_formats
                 if not resource_exports.get(format_name)
             ]
-            warnings: list[str] = []
+            warnings: list[str] = list(extra_warnings)
             if missing_formats:
                 warnings.append(
-                    "Spirit did not produce requested resource format(s): "
+                    "Upstream did not produce requested resource format(s): "
                     + ", ".join(missing_formats)
                 )
+            warnings.extend(_skipped_chapter_warnings(manifest))
             return BookNameAcquisitionResult(
                 status="completed",
                 stage="completed" if not warnings else "completed_with_warnings",
@@ -222,14 +241,46 @@ class BookNameAcquisitionService:
                 discovery_errors=list(discovery_errors),
                 warnings=warnings,
             )
-        except Exception as exc:
-            return BookNameAcquisitionResult(
-                status="failed",
-                stage="acquiring",
-                query=query,
-                candidates=resolution.candidates,
-                selected_candidate=selected,
-                reason=resolution.reason,
-                discovery_errors=list(discovery_errors),
-                error=str(exc),
+
+        try:
+            acquisition_service = self.acquisition_service_factory(
+                output_root=root,
+                human_formats=human_formats,
+                max_chapters=max(0, max_chapters),
+                resource_output_dir=resource_output_dir,
             )
+            book_dir = acquisition_service.ingest(str(selected["acquisition_locator"]))
+            return _finalize(book_dir, extra_warnings=[])
+        except Exception as exc:  # noqa: BLE001 - the mirror fallback is the product guarantee
+            spirit_error = str(exc)
+            try:
+                acquisition_service = self.acquisition_service_factory(
+                    output_root=root,
+                    human_formats=human_formats,
+                    max_chapters=max(0, max_chapters),
+                    resource_output_dir=resource_output_dir,
+                )
+                mirror_book, _report = self.mirror_fallback(
+                    query,
+                    raw_root=root / "mirror-raw",
+                    title_hint=query,
+                )
+                mirror_book.metadata["spirit_failure"] = spirit_error
+                book_dir = acquisition_service.store.persist(MirrorWebAdapter.name, mirror_book)
+                return _finalize(
+                    book_dir,
+                    extra_warnings=[
+                        f"主引擎获取失败，已通过镜像站兜底交付（{spirit_error}）",
+                    ],
+                )
+            except Exception as mirror_exc:  # noqa: BLE001
+                return BookNameAcquisitionResult(
+                    status="failed",
+                    stage="acquiring",
+                    query=query,
+                    candidates=resolution.candidates,
+                    selected_candidate=selected,
+                    reason=resolution.reason,
+                    discovery_errors=list(discovery_errors),
+                    error=f"{spirit_error} | mirror fallback also failed: {mirror_exc}",
+                )
