@@ -205,6 +205,10 @@ class SpiritEngineAdapter(AcquisitionAdapter):
             if message.startswith("Unsupported site:"):
                 raise RuntimeError(f"Unsupported Spirit site key: {site}") from exc
             raise RuntimeError(message) from exc
+        except ModuleNotFoundError as exc:
+            raise RuntimeError(
+                "Optional Spirit adapter is unavailable. Install the upstream package in the same Python environment: pip install novel-downloader-spiritlhl"
+            ) from exc
 
         raw_book_dir = self._workspace / "raw_data" / site / book_id
         book = load_spirit_cache(

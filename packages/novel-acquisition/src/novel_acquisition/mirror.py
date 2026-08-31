@@ -421,7 +421,12 @@ def doctor_report(*, timeout: float = 8.0, sites: dict[str, MirrorSite] | None =
     with ThreadPoolExecutor(max_workers=min(8, max(1, len(ordered)))) as pool:
         mirror_reports = list(pool.map(lambda site: probe_site(site, timeout=timeout), ordered))
     engine_available = find_spec("novel_downloader") is not None
-    search_available = find_spec("novel_downloader.plugins.search") is not None
+    search_available = False
+    if engine_available:
+        try:
+            search_available = find_spec("novel_downloader.plugins.search") is not None
+        except (ModuleNotFoundError, AttributeError):
+            search_available = False
     return {
         "mirrors": mirror_reports,
         "spirit_engine": {

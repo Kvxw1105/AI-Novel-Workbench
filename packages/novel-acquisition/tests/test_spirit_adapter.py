@@ -2,12 +2,60 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 import tempfile
+import types
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import patch
 
 from novel_acquisition.adapters.spirit import SpiritNovelDownloaderAdapter
 from novel_acquisition.service import AcquisitionService
+
+
+def _fake_engine_modules() -> dict[str, types.ModuleType]:
+    """Fake novel_downloader tree whose registrar rejects every site."""
+    root = types.ModuleType("novel_downloader")
+    plugins = types.ModuleType("novel_downloader.plugins")
+    registrar = types.ModuleType("novel_downloader.plugins.registrar")
+    schemas = types.ModuleType("novel_downloader.schemas")
+
+    def unsupported(site: str, cfg=None):
+        raise ValueError(f"Unsupported site: {site}")
+
+    registrar.get_client = unsupported
+    plugins.registrar = registrar
+    schemas.ClientConfig = type("ClientConfig", (), {"__init__": lambda self, **kwargs: None})
+    schemas.BookConfig = type(
+        "BookConfig", (), {"__init__": lambda self, book_id="", start_id=None, end_id=None: None}
+    )
+    schemas.ExporterConfig = type(
+        "ExporterConfig", (), {"__init__": lambda self, append_timestamp: None}
+    )
+    return {
+        "novel_downloader": root,
+        "novel_downloader.plugins": plugins,
+        "novel_downloader.plugins.registrar": registrar,
+        "novel_downloader.schemas": schemas,
+    }
+
+
+@contextmanager
+def engine_environment():
+    """Swap in a deterministic fake novel_downloader tree for one test."""
+    names = [name for name in sys.modules if name == "novel_downloader" or name.startswith("novel_downloader.")]
+    saved = {name: sys.modules[name] for name in names}
+    for name in names:
+        del sys.modules[name]
+    injected = _fake_engine_modules()
+    sys.modules.update(injected)
+    try:
+        yield
+    finally:
+        for name in injected:
+            sys.modules.pop(name, None)
+        sys.modules.update(saved)
 
 
 def make_spirit_cache(root: Path, *, missing_second: bool = False, with_debug: bool = False, dirty_second: bool = False, inaccessible_second: bool = False) -> Path:
@@ -157,7 +205,21 @@ class SpiritAdapterTest(unittest.TestCase):
     def test_live_spirit_locator_reports_unsupported_site_cleanly(self) -> None:
         adapter = SpiritNovelDownloaderAdapter(timeout=5)
         self.assertTrue(adapter.can_handle("spirit://demo/book-42"))
-        with self.assertRaisesRegex(RuntimeError, "Unsupported Spirit site key: demo"):
+        with engine_environment(), self.assertRaisesRegex(
+            RuntimeError, "Unsupported Spirit site key: demo"
+        ):
+            adapter.acquire("spirit://demo/book-42")
+
+    def test_missing_upstream_reports_install_hint(self) -> None:
+        adapter = SpiritNovelDownloaderAdapter(timeout=5)
+
+        def missing_engine(self: SpiritNovelDownloaderAdapter, site: str, book_id: str):
+            raise ModuleNotFoundError("No module named 'novel_downloader'")
+
+        with patch(
+            "novel_acquisition.adapters.spirit_engine.SpiritEngineAdapter._download",
+            missing_engine,
+        ), self.assertRaisesRegex(RuntimeError, "pip install novel-downloader-spiritlhl"):
             adapter.acquire("spirit://demo/book-42")
 
 
