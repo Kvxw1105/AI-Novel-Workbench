@@ -129,6 +129,8 @@ jobs:
             live-verification-data/**/manifest.json
             bookname-product-data/**/manifest.json
             bookname-product-data/**/metadata.json
+            bookname-product-data/**/raw/**
+            bookname-product-data/**/chapters/**
             bookname-product-data/**/exports/**
             bookname-product-data/resources/**
           if-no-files-found: warn
