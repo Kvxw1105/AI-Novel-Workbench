@@ -1,4 +1,4 @@
-name: Novel Acquisition v0.3 Live Product Acceptance
+name: Novel Acquisition v0.4 Book-name Product Acceptance
 
 on:
   workflow_dispatch:
@@ -20,7 +20,7 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Assemble v0.3 over Codex-accepted baseline
+      - name: Assemble v0.4 over accepted v0.3 baseline
         shell: bash
         run: |
           set -euo pipefail
@@ -30,9 +30,10 @@ jobs:
           CORE_ROOT="$(find /tmp/novel-acquisition-core -maxdepth 2 -name pyproject.toml -printf '%h\n' | head -n 1)"
           test -n "$CORE_ROOT"
           cp -R acceptance/novel-acquisition-v0.3-delta/. "$CORE_ROOT"/
+          cp -R acceptance/novel-acquisition-v0.4-product-delta/. "$CORE_ROOT"/
           echo "CORE_ROOT=$CORE_ROOT" >> "$GITHUB_ENV"
 
-      - name: Install assembled v0.3 core
+      - name: Install assembled v0.4 core
         run: |
           python -m pip install --upgrade pip
           python -m pip install "$CORE_ROOT"
@@ -68,13 +69,66 @@ jobs:
             --output ./live-verification-data \
             --report ./artifacts/live-verification-report.json
 
-      - name: Upload v0.3 acceptance evidence
+      - name: Prove book-name to saved resource files
+        run: |
+          novel-acquire get 刀剑神皇 \
+            --author 乱世狂刀 \
+            --candidate quanben5:daojianshenhuang \
+            --format md txt epub html \
+            --max-chapters 2 \
+            --output ./bookname-product-data \
+            --timeout 12 \
+            --json > artifacts/bookname-acquisition-result.json
+          python - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+
+          result = json.loads(Path('artifacts/bookname-acquisition-result.json').read_text(encoding='utf-8'))
+          assert result['status'] == 'completed', result
+          assert result['stage'] == 'completed', result
+          selected = result['selected_candidate']
+          assert selected['title'] == '刀剑神皇', selected
+          assert selected['author'] == '乱世狂刀', selected
+          assert selected['site'] == 'quanben5', selected
+          assert selected['book_id'] == 'daojianshenhuang', selected
+          assert selected['acquisition_locator'] == 'spirit://quanben5/daojianshenhuang', selected
+
+          manifest_path = Path(result['manifest_path'])
+          assert manifest_path.is_file(), manifest_path
+          manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+          assert manifest['title'] == '刀剑神皇', manifest
+          assert manifest['author'] == '乱世狂刀', manifest
+          assert len(manifest['chapters']) == 2, manifest
+          book_dir = manifest_path.parent
+          for chapter in manifest['chapters']:
+              raw_path = book_dir / chapter['raw_ref']
+              assert raw_path.is_file(), raw_path
+              assert hashlib.sha256(raw_path.read_bytes()).hexdigest() == chapter['source_sha256'], chapter
+
+          for fmt in ('md', 'txt'):
+              assert Path(result['canonical_exports'][fmt]).is_file(), result
+          for fmt in ('txt', 'epub', 'html'):
+              assert result['resource_exports'].get(fmt), result
+              for path_text in result['resource_exports'][fmt]:
+                  assert Path(path_text).exists(), path_text
+          html_dir = Path(result['resource_exports']['html'][0])
+          assert html_dir.is_dir(), html_dir
+          assert (html_dir / 'index.html').is_file(), html_dir
+          PY
+
+      - name: Upload v0.4 acceptance evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: novel-acquisition-v0.3-live-evidence
+          name: novel-acquisition-v0.4-bookname-evidence
           path: |
             artifacts/discovery-report.json
             artifacts/live-verification-report.json
+            artifacts/bookname-acquisition-result.json
             live-verification-data/**/manifest.json
+            bookname-product-data/**/manifest.json
+            bookname-product-data/**/metadata.json
+            bookname-product-data/**/exports/**
+            bookname-product-data/resources/**
           if-no-files-found: warn
