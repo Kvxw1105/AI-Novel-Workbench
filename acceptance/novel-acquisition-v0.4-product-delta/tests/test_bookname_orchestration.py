@@ -1,0 +1,206 @@
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from novel_acquisition.adapters.base import AcquisitionAdapter, AdapterBook, RawChapter
+from novel_acquisition.discovery import DiscoveryService, SpiritSearchProvider
+from novel_acquisition.orchestration import BookNameAcquisitionService
+from novel_acquisition.service import AcquisitionService
+
+
+class FakeDiscoveryProvider(SpiritSearchProvider):
+    name = "fake-spirit-search"
+
+    def _run_search(self, query, *, sites, limit, per_site_limit, timeout):
+        candidates = [
+            {
+                "site": "demo-a",
+                "book_id": "book-42",
+                "book_url": "https://example.invalid/book-42",
+                "cover_url": "",
+                "title": "测试长篇",
+                "author": "测试作者",
+                "latest_chapter": "第二章",
+                "update_date": "",
+                "word_count": "",
+                "priority": 1,
+            },
+            {
+                "site": "demo-b",
+                "book_id": "book-99",
+                "book_url": "https://example.invalid/book-99",
+                "cover_url": "",
+                "title": "测试长篇",
+                "author": "测试作者",
+                "latest_chapter": "第二章",
+                "update_date": "",
+                "word_count": "",
+                "priority": 2,
+            },
+        ]
+        if sites:
+            candidates = [item for item in candidates if item["site"] in sites]
+        return candidates
+
+
+class FakeBookAdapter(AcquisitionAdapter):
+    name = "fake-spirit-acquisition"
+
+    def can_handle(self, source: str) -> bool:
+        return source.startswith("spirit://demo-a/")
+
+    def acquire(self, source: str) -> AdapterBook:
+        return AdapterBook(
+            title="测试长篇",
+            author="测试作者",
+            source_locator=source,
+            chapters=[
+                RawChapter(
+                    index=1,
+                    title="第一章",
+                    raw_bytes=b"chapter-one",
+                    raw_extension="txt",
+                    text="第一章正文",
+                    locator="https://example.invalid/c1",
+                    source_id="c1",
+                ),
+                RawChapter(
+                    index=2,
+                    title="第二章",
+                    raw_bytes=b"chapter-two",
+                    raw_extension="txt",
+                    text="第二章正文",
+                    locator="https://example.invalid/c2",
+                    source_id="c2",
+                ),
+            ],
+            metadata={"upstream_exports": {}},
+        )
+
+
+class FailingBookAdapter(FakeBookAdapter):
+    def acquire(self, source: str) -> AdapterBook:
+        raise RuntimeError("source unavailable")
+
+
+class AcquisitionFactory:
+    def __init__(self, adapter: AcquisitionAdapter) -> None:
+        self.adapter = adapter
+        self.calls: list[dict[str, object]] = []
+
+    def __call__(
+        self,
+        *,
+        output_root: Path,
+        human_formats: list[str],
+        max_chapters: int,
+        resource_output_dir: Path,
+    ) -> AcquisitionService:
+        self.calls.append(
+            {
+                "output_root": output_root,
+                "human_formats": human_formats,
+                "max_chapters": max_chapters,
+                "resource_output_dir": resource_output_dir,
+            }
+        )
+        return AcquisitionService(output_root, adapters=[self.adapter])
+
+
+class BookNameAcquisitionServiceTest(unittest.TestCase):
+    def make_service(self, adapter: AcquisitionAdapter):
+        factory = AcquisitionFactory(adapter)
+        service = BookNameAcquisitionService(
+            discovery_service=DiscoveryService([FakeDiscoveryProvider()]),
+            acquisition_service_factory=factory,
+        )
+        return service, factory
+
+    def test_book_name_to_selected_locator_and_real_canonical_files(self) -> None:
+        service, factory = self.make_service(FakeBookAdapter())
+        with tempfile.TemporaryDirectory() as temporary:
+            output_root = Path(temporary) / "library"
+
+            result = service.get(
+                "测试长篇",
+                author="测试作者",
+                candidate_id_value="demo-a:book-42",
+                output_root=output_root,
+                formats=["md", "txt"],
+            )
+
+            self.assertEqual(result.status, "completed")
+            self.assertEqual(
+                result.selected_candidate["acquisition_locator"],
+                "spirit://demo-a/book-42",
+            )
+            self.assertTrue(Path(result.manifest_path).is_file())
+            self.assertTrue(Path(result.canonical_exports["md"]).is_file())
+            self.assertTrue(Path(result.canonical_exports["txt"]).is_file())
+            self.assertTrue(Path(result.manifest_path).is_absolute())
+
+        self.assertEqual(factory.calls[0]["human_formats"], ["txt"])
+
+    def test_ambiguous_candidates_do_not_start_acquisition(self) -> None:
+        service, factory = self.make_service(FakeBookAdapter())
+        with tempfile.TemporaryDirectory() as temporary:
+            result = service.get(
+                "测试长篇",
+                author="测试作者",
+                output_root=Path(temporary),
+                formats=["txt"],
+            )
+
+        self.assertEqual(result.status, "ambiguous")
+        self.assertEqual(len(result.candidates), 2)
+        self.assertEqual(factory.calls, [])
+
+    def test_source_filter_can_select_one_candidate(self) -> None:
+        service, _ = self.make_service(FakeBookAdapter())
+        with tempfile.TemporaryDirectory() as temporary:
+            result = service.get(
+                "测试长篇",
+                author="测试作者",
+                site="demo-a",
+                output_root=Path(temporary),
+                formats=["md"],
+            )
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.selected_candidate["candidate_id"], "demo-a:book-42")
+
+    def test_acquisition_failure_preserves_discovery_and_selected_candidate(self) -> None:
+        service, _ = self.make_service(FailingBookAdapter())
+        with tempfile.TemporaryDirectory() as temporary:
+            result = service.get(
+                "测试长篇",
+                candidate_id_value="demo-a:book-42",
+                output_root=Path(temporary),
+                formats=["epub"],
+            )
+
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.stage, "acquiring")
+        self.assertEqual(result.selected_candidate["candidate_id"], "demo-a:book-42")
+        self.assertEqual(len(result.candidates), 2)
+        self.assertIn("source unavailable", result.error)
+
+    def test_rights_unknown_does_not_block_acquisition_attempt(self) -> None:
+        service, factory = self.make_service(FakeBookAdapter())
+        with tempfile.TemporaryDirectory() as temporary:
+            result = service.get(
+                "测试长篇",
+                candidate_id_value="demo-a:book-42",
+                output_root=Path(temporary),
+                formats=["md"],
+            )
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.selected_candidate["rights_status"], "unknown")
+        self.assertEqual(len(factory.calls), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
