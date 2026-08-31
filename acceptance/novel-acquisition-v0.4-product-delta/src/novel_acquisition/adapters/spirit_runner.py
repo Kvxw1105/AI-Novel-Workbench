@@ -93,7 +93,7 @@ def _export_book_resources(
         existing = [
             str(Path(path).resolve())
             for path in paths
-            if Path(path).resolve().is_file()
+            if Path(path).resolve().exists()
         ]
         result[str(format_name)] = existing
     return result

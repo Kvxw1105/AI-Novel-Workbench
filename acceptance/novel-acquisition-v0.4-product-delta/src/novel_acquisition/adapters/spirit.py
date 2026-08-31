@@ -178,7 +178,7 @@ def _existing_upstream_exports(run_manifest: Path | None) -> dict[str, list[str]
         paths = []
         for raw_path in raw_paths:
             path = Path(str(raw_path))
-            if path.is_absolute() and path.is_file():
+            if path.is_absolute() and path.exists():
                 paths.append(str(path))
         if paths:
             exports[str(format_name)] = paths

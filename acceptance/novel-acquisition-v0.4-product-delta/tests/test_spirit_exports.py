@@ -27,9 +27,14 @@ class FakeExportClient:
         self.calls.append({"book": book, "cfg": cfg, "formats": list(formats)})
         result: dict[str, list[Path]] = {}
         for format_name in formats:
-            path = self.output_dir / f"测试长篇.{format_name}"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(format_name, encoding="utf-8")
+            if format_name == "html":
+                path = self.output_dir / "测试长篇"
+                path.mkdir(parents=True, exist_ok=True)
+                (path / "index.html").write_text("html", encoding="utf-8")
+            else:
+                path = self.output_dir / f"测试长篇.{format_name}"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(format_name, encoding="utf-8")
             result[format_name] = [path]
         return result
 
@@ -106,6 +111,8 @@ class SpiritResourceExportTest(unittest.TestCase):
         self.assertEqual(client.calls[0]["formats"], ["txt", "epub", "html"])
         self.assertFalse(client.calls[0]["cfg"].append_timestamp)
         self.assertEqual(set(result), {"txt", "epub", "html"})
+        self.assertEqual(len(result["html"]), 1)
+        self.assertEqual(Path(result["html"][0]).name, "测试长篇")
         self.assertTrue(
             all(Path(path).is_absolute() for paths in result.values() for path in paths)
         )
@@ -117,17 +124,21 @@ class SpiritResourceExportTest(unittest.TestCase):
             resource_dir.mkdir()
             epub = resource_dir / "测试长篇.epub"
             text = resource_dir / "测试长篇.txt"
+            html = resource_dir / "测试长篇"
             epub.write_bytes(b"epub")
             text.write_text("txt", encoding="utf-8")
+            html.mkdir()
+            (html / "index.html").write_text("html", encoding="utf-8")
             book_dir = write_spirit_cache(
                 workspace,
-                {"epub": [str(epub)], "txt": [str(text)]},
+                {"epub": [str(epub)], "txt": [str(text)], "html": [str(html)]},
             )
 
             acquired = load_spirit_cache(book_dir)
 
         self.assertEqual(acquired.metadata["upstream_exports"]["epub"], [str(epub)])
         self.assertEqual(acquired.metadata["upstream_exports"]["txt"], [str(text)])
+        self.assertEqual(acquired.metadata["upstream_exports"]["html"], [str(html)])
 
     def test_spirit_cache_drops_missing_or_relative_export_paths(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

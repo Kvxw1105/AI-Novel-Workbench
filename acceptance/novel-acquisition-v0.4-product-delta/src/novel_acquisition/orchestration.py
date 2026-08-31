@@ -84,7 +84,7 @@ def _existing_resource_exports(manifest: dict[str, Any]) -> dict[str, list[str]]
         paths = [
             str(Path(str(path)).resolve())
             for path in raw_paths
-            if Path(str(path)).is_absolute() and Path(str(path)).is_file()
+            if Path(str(path)).is_absolute() and Path(str(path)).exists()
         ]
         if paths:
             exports[str(format_name)] = paths
