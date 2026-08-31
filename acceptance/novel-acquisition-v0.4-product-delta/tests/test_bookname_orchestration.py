@@ -181,7 +181,7 @@ class BookNameAcquisitionServiceTest(unittest.TestCase):
             )
 
         self.assertEqual(result.status, "ambiguous")
-        self.assertEqual(len(result.candidates), 1)
+        self.assertEqual(len(result.candidates), 2)
         self.assertEqual(factory.calls, [])
 
     def test_source_filter_can_select_one_candidate(self) -> None:
@@ -211,7 +211,7 @@ class BookNameAcquisitionServiceTest(unittest.TestCase):
         self.assertEqual(result.status, "failed")
         self.assertEqual(result.stage, "acquiring")
         self.assertEqual(result.selected_candidate["candidate_id"], "demo-a:book-42")
-        self.assertEqual(len(result.candidates), 2)
+        self.assertEqual(len(result.candidates), 1)
         self.assertIn("source unavailable", result.error)
 
     def test_missing_requested_human_export_is_reported_after_canonical_save(self) -> None:
