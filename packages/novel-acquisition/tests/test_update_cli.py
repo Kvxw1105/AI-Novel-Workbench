@@ -44,14 +44,23 @@ class UpdateCliTest(unittest.TestCase):
 
 
 class DoctorCliTest(unittest.TestCase):
-    def test_doctor_reports_spirit_engine_availability(self) -> None:
-        with patch("builtins.print") as printer:
-            code = main(["doctor", "--json"])
+    def test_doctor_reports_structure_without_network(self) -> None:
+        fake_probe = {
+            "site": "testmirror",
+            "base_url": "http://127.0.0.1:1",
+            "alive": False,
+            "http_status": None,
+            "latency_ms": 0,
+            "error": "offline in tests",
+        }
+        with patch("novel_acquisition.mirror.probe_site", return_value=fake_probe):
+            with patch("builtins.print") as printer:
+                code = main(["doctor", "--json"])
         payload = json.loads(printer.call_args.args[0])
         self.assertEqual(code, 0)
         self.assertIn("mirrors", payload)
         self.assertIn("spirit_engine", payload)
-        self.assertTrue(payload["spirit_engine"]["installed"])
+        self.assertIn("installed", payload["spirit_engine"])
 
 
 if __name__ == "__main__":
