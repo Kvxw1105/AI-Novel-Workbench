@@ -1,21 +1,18 @@
-name: Novel Acquisition Live Acceptance
+name: Novel Acquisition v0.3 Live Product Acceptance
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - novel-acquisition-live-acceptance
-  pull_request:
-    branches:
-      - main
-  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  live-acceptance:
+  live-product-acceptance:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
@@ -23,15 +20,43 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Prepare isolated acquisition core
+      - name: Assemble v0.3 over Codex-accepted baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/novel-acquisition-core
+          mkdir -p /tmp/novel-acquisition-core
+          unzip -q acceptance/novel-acquisition-core-v0.2.2-final.zip -d /tmp/novel-acquisition-core
+          CORE_ROOT="$(find /tmp/novel-acquisition-core -maxdepth 2 -name pyproject.toml -printf '%h\n' | head -n 1)"
+          test -n "$CORE_ROOT"
+          cp -R acceptance/novel-acquisition-v0.3-delta/. "$CORE_ROOT"/
+          echo "CORE_ROOT=$CORE_ROOT" >> "$GITHUB_ENV"
+
+      - name: Install assembled v0.3 and upstream
         run: |
           python -m pip install --upgrade pip
-          python -m pip install acceptance/novel_acquisition_core-0.2.1-py3-none-any.whl
+          python -m pip install "$CORE_ROOT"
           python -m pip install novel-downloader-spiritlhl
 
-      - name: Run two-site live MVP acceptance
+      - name: Run deterministic regression
+        run: |
+          PYTHONPATH="$CORE_ROOT/src" python -m unittest discover -s "$CORE_ROOT/tests" -v
+
+      - name: Prove real discovery without a rights gate
         run: |
           mkdir -p artifacts
+          novel-acquire search 三体 --limit 20 --site-limit 10 --timeout 10 > artifacts/discovery-report.json
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          report = json.loads(Path('artifacts/discovery-report.json').read_text(encoding='utf-8'))
+          assert report['result_count'] > 0, report
+          assert all(item['rights_status'] == 'unknown' for item in report['results']), report
+          assert all(item['acquisition_locator'].startswith('spirit://') for item in report['results']), report
+          PY
+
+      - name: Regress Codex-proven two-site acquisition
+        run: |
           novel-acquire verify-live \
             spirit://n17k/1318165 \
             spirit://quanben5/sidamingzhu \
@@ -40,12 +65,13 @@ jobs:
             --output ./live-verification-data \
             --report ./artifacts/live-verification-report.json
 
-      - name: Upload acceptance evidence
+      - name: Upload v0.3 acceptance evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: novel-acquisition-live-acceptance
+          name: novel-acquisition-v0.3-live-evidence
           path: |
+            artifacts/discovery-report.json
             artifacts/live-verification-report.json
             live-verification-data/**/manifest.json
           if-no-files-found: warn
