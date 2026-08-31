@@ -3,9 +3,13 @@
 ## Current status
 
 - Baseline Novel Acquisition Core v0.3: `ACCEPT 7/7` (unchanged).
-- v0.4 product orchestration: locally implemented and live verified.
+- v0.4 product orchestration: `ACCEPT` — locally and remotely live verified.
 - Branch: `novel-acquisition-live-acceptance`.
-- CI/push status: pending the v0.4 workflow run at the time this document was created.
+- Verified implementation head: `32ef2612c667c2f347f8c3b22441fa55f7acb1f4`.
+- GitHub Actions run: `33379916394` — `success`.
+- Actions job: `99449705596` — all steps passed in 43 seconds.
+- Evidence artifact: `novel-acquisition-v0.4-bookname-evidence` (`9753344451`).
+- Artifact digest: `sha256:97e8f199545b092fce86e78597eec20396e6547ea4c6f1dfd5d2787d49805b46`.
 
 ## KEEP / WRAP / REPLACE / DELETE
 
@@ -81,6 +85,16 @@ Spirit resource evidence:
 - EPUB SHA-256: `2d20cbfd31ec403842a6da4223d4140e32595f6201e1265c65dd5a2e9b72456e`;
 - HTML: directory export with `index.html` (1143 bytes).
 
-## Remaining acceptance action
+## Remote evidence verification
 
-Push the branch, wait for `Novel Acquisition v0.4 Book-name Product Acceptance`, download the artifact, and independently confirm its result JSON, manifest and exported resources. Do not label CI or remote live acceptance PASS before that evidence exists.
+The final Actions artifact was downloaded and checked independently after the workflow completed:
+
+- result JSON: `status=completed`, `stage=completed`;
+- title/author/source: `刀剑神皇` / `乱世狂刀` / `quanben5:daojianshenhuang`;
+- manifest: 2 chapters;
+- both artifact Raw HTML files exist and their recalculated SHA-256 values match manifest records:
+  - `1de08fec212b43bb103106b98a0aef12629adaea716ea4a37998a2edc7b05b10`;
+  - `3836fb95613d563fa73afabb9246b256fc349584968d434e6aaca084b3593fc0`;
+- artifact contains chapter Markdown, Canonical `full.md` / `full.txt`, Spirit TXT / EPUB, and the complete HTML directory with `index.html`.
+
+Final product judgment: **book-name acquisition orchestration ACCEPT; remaining acceptance work: 0**.
