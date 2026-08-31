@@ -125,9 +125,14 @@ class BookNameAcquisitionService:
                 query=title,
                 error="Book title cannot be empty",
             )
+        discovery_site = site
+        if not discovery_site and candidate_id_value:
+            candidate_site, separator, _ = candidate_id_value.partition(":")
+            if separator:
+                discovery_site = candidate_site.strip()
         discovery = self.discovery_service.search(
             query,
-            sites=[site] if site else None,
+            sites=[discovery_site] if discovery_site else None,
             limit=max(1, search_limit),
             per_site_limit=max(1, per_site_limit),
             timeout=max(0.1, search_timeout),

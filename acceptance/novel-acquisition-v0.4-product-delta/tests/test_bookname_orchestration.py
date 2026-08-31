@@ -45,6 +45,33 @@ class FakeDiscoveryProvider(SpiritSearchProvider):
         return candidates
 
 
+class CandidateSiteOnlyProvider(FakeDiscoveryProvider):
+    def _run_search(self, query, *, sites, limit, per_site_limit, timeout):
+        if sites == ["demo-a"]:
+            return super()._run_search(
+                query,
+                sites=sites,
+                limit=limit,
+                per_site_limit=per_site_limit,
+                timeout=timeout,
+            )
+        return [
+            {
+                "site": "distractor",
+                "book_id": str(index),
+                "book_url": f"https://example.invalid/{index}",
+                "cover_url": "",
+                "title": f"干扰结果{index}",
+                "author": "其他作者",
+                "latest_chapter": "",
+                "update_date": "",
+                "word_count": "",
+                "priority": index,
+            }
+            for index in range(20)
+        ]
+
+
 class FakeBookAdapter(AcquisitionAdapter):
     name = "fake-spirit-acquisition"
 
@@ -154,7 +181,7 @@ class BookNameAcquisitionServiceTest(unittest.TestCase):
             )
 
         self.assertEqual(result.status, "ambiguous")
-        self.assertEqual(len(result.candidates), 2)
+        self.assertEqual(len(result.candidates), 1)
         self.assertEqual(factory.calls, [])
 
     def test_source_filter_can_select_one_candidate(self) -> None:
@@ -216,6 +243,23 @@ class BookNameAcquisitionServiceTest(unittest.TestCase):
         self.assertEqual(result.status, "completed")
         self.assertEqual(result.selected_candidate["rights_status"], "unknown")
         self.assertEqual(len(factory.calls), 1)
+
+    def test_explicit_candidate_revalidates_search_on_candidate_site(self) -> None:
+        factory = AcquisitionFactory(FakeBookAdapter())
+        service = BookNameAcquisitionService(
+            discovery_service=DiscoveryService([CandidateSiteOnlyProvider()]),
+            acquisition_service_factory=factory,
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            result = service.get(
+                "测试长篇",
+                candidate_id_value="demo-a:book-42",
+                output_root=Path(temporary),
+                formats=["md"],
+            )
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.selected_candidate["candidate_id"], "demo-a:book-42")
 
 
 if __name__ == "__main__":
