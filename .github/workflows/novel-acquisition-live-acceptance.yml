@@ -32,15 +32,18 @@ jobs:
           cp -R acceptance/novel-acquisition-v0.3-delta/. "$CORE_ROOT"/
           echo "CORE_ROOT=$CORE_ROOT" >> "$GITHUB_ENV"
 
-      - name: Install assembled v0.3 and upstream
+      - name: Install assembled v0.3 core
         run: |
           python -m pip install --upgrade pip
           python -m pip install "$CORE_ROOT"
-          python -m pip install novel-downloader-spiritlhl
 
-      - name: Run deterministic regression
+      - name: Run deterministic regression before optional upstream install
         run: |
           PYTHONPATH="$CORE_ROOT/src" python -m unittest discover -s "$CORE_ROOT/tests" -v
+
+      - name: Install Spirit upstream
+        run: |
+          python -m pip install novel-downloader-spiritlhl
 
       - name: Prove real discovery without a rights gate
         run: |
