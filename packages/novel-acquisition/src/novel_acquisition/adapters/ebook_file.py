@@ -57,10 +57,15 @@ class EbookFileAdapter(AcquisitionAdapter):
             return self._acquire_file(key)
         source_obj = get_ebook_source(kind)
         candidate = self._resolve_candidate(source_obj, kind, key, extra)
-        data, _content_type = source_obj.download(candidate, format_name=self.format_name or self._default_format(kind))
-        extension = self.format_name or self._default_format(kind)
-        if extension == "epub" and not data[:4] == b"PK\x03\x04":
-            raise RuntimeError(f"Ebook download did not produce an EPUB (got {len(data)} bytes)")
+        requested_format = self.format_name or self._default_format(kind)
+        data, content_type = source_obj.download(candidate, format_name=requested_format)
+        if data[:5] == b"\xef\xbb\xbf<!DOC" or b"<!DOCTYPE" in data[:200] or data[:1] == b"<":
+            raise RuntimeError(
+                f"Ebook download for {kind}/{key} returned an HTML page instead of a file "
+                f"({len(data)} bytes). The mirror requires an interactive session or the source "
+                "is blocking automated downloads; use --source gutenberg or an accessible libgen mirror."
+            )
+        extension = self._detect_extension(candidate, requested_format, data)
         title = candidate.title or f"{kind}-{key}"
         return AdapterBook(
             title=title,
@@ -84,6 +89,16 @@ class EbookFileAdapter(AcquisitionAdapter):
         )
 
     @staticmethod
+    def _detect_extension(candidate: EbookCandidate, requested: str, data: bytes) -> str:
+        if data[:4] == b"PK\x03\x04":
+            return "epub"
+        if data[:4] == b"%PDF":
+            return "pdf"
+        if requested in {"epub", "pdf", "mobi", "txt", "azw", "djvu"}:
+            return requested
+        return (candidate.formats[0] if candidate.formats else "bin")
+
+    @staticmethod
     def _default_format(kind: str) -> str:
         return _GUTENBERG_DEFAULT_FORMATS.get(kind, "epub")
 
@@ -105,6 +120,8 @@ class EbookFileAdapter(AcquisitionAdapter):
             )
         if isinstance(source_obj, LibgenSource):
             mirror = extra.get("mirror") or ""
+            if mirror and not mirror.startswith(("http://", "https://")):
+                mirror = "https://" + mirror
             return EbookCandidate(
                 source=kind,
                 source_id=key,

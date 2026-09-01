@@ -14,7 +14,7 @@ from .adapters import (
     SpiritNovelDownloaderAdapter,
 )
 from .discovery import DiscoveryService
-from .ebook import parse_ebook_locator, search_ebooks
+from .ebook import ebook_sources_status, parse_ebook_locator, search_ebooks
 from .mirror import MIRROR_SITES, doctor_report, search_mirror, live_sites
 from .orchestration import BookNameAcquisitionResult, BookNameAcquisitionService
 from .service import AcquisitionService
@@ -83,7 +83,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     ebook_search = ebook_sub.add_parser("search", help="Search free ebook sources by title")
     ebook_search.add_argument("query", help="Book title")
-    ebook_search.add_argument("--source", action="append", default=[], choices=["gutenberg", "libgen"], help="Restrict to specific sources (repeatable)")
+    ebook_search.add_argument("--source", action="append", default=[], choices=["gutenberg", "libgen", "annas", "zlib"], help="Restrict to specific sources (repeatable)")
+    ebook_search.add_argument("--group", action="append", default=[], choices=["global", "overseas"], help="Restrict to a source group (repeatable): global = 国内直连可用, overseas = 海外网络/镜像")
     ebook_search.add_argument("--limit", type=int, default=10)
     ebook_search.add_argument("--timeout", type=float, default=30.0)
     ebook_search.add_argument("--json", action="store_true")
@@ -237,6 +238,7 @@ def _run_ebook(args) -> int:
         payload = search_ebooks(
             args.query,
             sources=args.source or None,
+            groups=args.group or None,
             limit=max(1, args.limit),
             timeout=max(5.0, args.timeout),
         )
@@ -366,6 +368,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "doctor":
         report = doctor_report(timeout=max(1.0, args.timeout))
+        report["ebook_sources"] = ebook_sources_status(timeout=max(1.0, args.timeout))
         if args.json:
             print(json.dumps(report, ensure_ascii=False, indent=2))
         else:
@@ -378,6 +381,19 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  引擎 spirit-novel-downloader  {state}")
             if not engine["installed"]:
                 print(f"  安装提示：{engine['install_hint']}")
+            for source in report["ebook_sources"]:
+                alive = sum(1 for entry in source["mirrors"] if entry["alive"])
+                if not source["configured"]:
+                    state = "未配置"
+                elif alive:
+                    state = f"可用（{alive}/{len(source['mirrors'])} 镜像存活）"
+                else:
+                    state = "不可达（海外源需翻墙或可用镜像）"
+                print(f"  电子书 {source['source']:<10} [{source['group_label']}] {state}")
+                for entry in source["mirrors"]:
+                    if not entry["alive"]:
+                        continue
+                    print(f"      {entry['mirror']}（HTTP {entry['http_status']}）")
         return 0
     if args.command == "ebook":
         return _run_ebook(args)

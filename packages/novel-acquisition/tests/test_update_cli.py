@@ -53,13 +53,26 @@ class DoctorCliTest(unittest.TestCase):
             "latency_ms": 0,
             "error": "offline in tests",
         }
-        with patch("novel_acquisition.mirror.probe_site", return_value=fake_probe):
+        fake_ebook = [
+            {
+                "source": "gutenberg",
+                "display_name": "Project Gutenberg",
+                "group": "global",
+                "group_label": "国内/直连可用",
+                "mirrors": [],
+                "configured": True,
+            }
+        ]
+        with patch("novel_acquisition.mirror.probe_site", return_value=fake_probe), patch(
+            "novel_acquisition.cli.ebook_sources_status", return_value=fake_ebook
+        ):
             with patch("builtins.print") as printer:
                 code = main(["doctor", "--json"])
         payload = json.loads(printer.call_args.args[0])
         self.assertEqual(code, 0)
         self.assertIn("mirrors", payload)
         self.assertIn("spirit_engine", payload)
+        self.assertIn("ebook_sources", payload)
         self.assertIn("installed", payload["spirit_engine"])
 
 

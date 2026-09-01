@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import threading
 import unittest
@@ -10,8 +11,11 @@ from unittest.mock import patch
 
 from novel_acquisition.cli import main
 from novel_acquisition.ebook import (
+    AnnaArchiveSource,
     GutenbergSource,
     LibgenSource,
+    ZLibrarySource,
+    ebook_sources_status,
     parse_ebook_locator,
     search_ebooks,
 )
@@ -43,6 +47,20 @@ LIBGEN_SEARCH = """<html><body>
 """
 
 
+ANNA_SEARCH = """<html><body>
+<div class="book-item">
+  <h3><a href="/md5/a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4">The Dream Book</a></h3>
+  <a href="https://annas-archive.org/md5/a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4">mirror</a>
+  <a href="https://annas-archive.org/md5/f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3">mirror2</a>
+</div>
+<div class="book-item">
+  <h3><a href="/md5/33f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2">Second Book</a></h3>
+  <a href="https://annas-archive.org/md5/33f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2">mirror</a>
+</div>
+</body></html>
+"""
+
+
 class EbookHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:
         return
@@ -50,6 +68,9 @@ class EbookHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         if self.path == "/":
             payload = b"<html><body>Libgen home page with enough text to pass the probe.</body></html>"
+            ctype = "text/html"
+        elif self.path.startswith("/search?q="):
+            payload = ANNA_SEARCH.encode("utf-8")
             ctype = "text/html"
         elif self.path.startswith("/ebooks/search.opds/"):
             payload = ATOM_FEED.encode("utf-8")
@@ -147,6 +168,53 @@ class EbookSourceTest(unittest.TestCase):
         self.assertGreaterEqual(payload["result_count"], 2)
         self.assertTrue(payload["errors"])
         self.assertIn("libgen", payload["errors"][0]["source"])
+
+    def test_group_filter_skips_not_requested_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch(
+            "novel_acquisition.ebook.SOURCES",
+            {"gutenberg": GutenbergSource(), "libgen": LibgenSource(mirrors=["http://127.0.0.1:1"])},
+        ), patch("novel_acquisition.ebook.GUTENBERG_BASE", self.base):
+            payload = search_ebooks("dream", groups=["global"], limit=5)
+        self.assertGreaterEqual(payload["result_count"], 2)
+        self.assertEqual(payload["errors"], [])
+
+    def test_annas_search_parses_md5_links(self) -> None:
+        source = AnnaArchiveSource(mirrors=[self.base])
+        results = source.search("the dream book", limit=5)
+        self.assertGreaterEqual(len(results), 2)
+        self.assertEqual(results[0].source_id, "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4")
+        self.assertTrue(results[0].locator.startswith("libgen://"))
+        self.assertIn(AnnaArchiveSource.group, ("global", "overseas"))
+
+    def test_annas_is_in_overseas_group(self) -> None:
+        self.assertEqual(AnnaArchiveSource().group, "overseas")
+        self.assertEqual(GutenbergSource().group, "global")
+        self.assertEqual(LibgenSource().group, "overseas")
+        self.assertEqual(ZLibrarySource().group, "overseas")
+
+    def test_zlib_unconfigured_reports_clear_error(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            source = ZLibrarySource()
+        with self.assertRaisesRegex(RuntimeError, "ZLIB_DOMAIN"):
+            source.search("test", limit=5)
+
+    def test_ebook_sources_status_reports_groups(self) -> None:
+        with patch(
+            "novel_acquisition.ebook.SOURCES",
+            {
+                "gutenberg": GutenbergSource(),
+                "zlib": ZLibrarySource(domain="https://example.invalid"),
+            },
+        ), patch("novel_acquisition.ebook._session") as fake_session:
+            fake_headers = {
+                "status_code": 200,
+                "text": "x" * 300,
+            }
+            fake_session.return_value.get.return_value = type("R", (), fake_headers)()
+            report = ebook_sources_status(timeout=2)
+        by_source = {item["source"]: item for item in report}
+        self.assertEqual(by_source["gutenberg"]["group"], "global")
+        self.assertEqual(by_source["zlib"]["group"], "overseas")
 
 
 class EbookCliTest(unittest.TestCase):
