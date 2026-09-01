@@ -14,6 +14,7 @@ from .adapters import (
     SpiritNovelDownloaderAdapter,
 )
 from .discovery import DiscoveryService
+from .ebook import parse_ebook_locator, search_ebooks
 from .mirror import MIRROR_SITES, doctor_report, search_mirror, live_sites
 from .orchestration import BookNameAcquisitionResult, BookNameAcquisitionService
 from .service import AcquisitionService
@@ -76,6 +77,27 @@ def build_parser() -> argparse.ArgumentParser:
     doctor = sub.add_parser("doctor", help="Probe mirror sites and check engine availability")
     doctor.add_argument("--json", action="store_true", help="Emit machine-readable doctor JSON")
     doctor.add_argument("--timeout", type=float, default=8.0, help="Per-site probe timeout")
+
+    ebook = sub.add_parser("ebook", help="Free ebook sources: Gutenberg, Libgen, or local ebook files")
+    ebook_sub = ebook.add_subparsers(dest="ebook_action", required=True)
+
+    ebook_search = ebook_sub.add_parser("search", help="Search free ebook sources by title")
+    ebook_search.add_argument("query", help="Book title")
+    ebook_search.add_argument("--source", action="append", default=[], choices=["gutenberg", "libgen"], help="Restrict to specific sources (repeatable)")
+    ebook_search.add_argument("--limit", type=int, default=10)
+    ebook_search.add_argument("--timeout", type=float, default=30.0)
+    ebook_search.add_argument("--json", action="store_true")
+
+    ebook_get = ebook_sub.add_parser("get", help="Download one ebook by locator (gb://<id>, libgen://<mirror>/<md5>) and archive it")
+    ebook_get.add_argument("locator", help="Ebook locator, e.g. gb://408 or libgen://libgen.rs/<md5>")
+    ebook_get.add_argument("--format", choices=["epub", "txt", "pdf", "mobi"], default="", help="Requested format (default per source)")
+    ebook_get.add_argument("--output", default="./data", help="Canonical output root")
+    ebook_get.add_argument("--json", action="store_true")
+
+    ebook_add = ebook_sub.add_parser("add", help="Archive a local ebook file (epub/pdf/mobi/azw/djvu/txt)")
+    ebook_add.add_argument("file", help="Path to the ebook file")
+    ebook_add.add_argument("--output", default="./data", help="Canonical output root")
+    ebook_add.add_argument("--json", action="store_true")
 
     inspect_cmd = sub.add_parser("inspect", help="Print a compact summary of a manifest.json")
     inspect_cmd.add_argument("manifest")
@@ -192,6 +214,66 @@ def _merge_mirror_results(query: str, payload: dict, limit: int) -> dict:
     return payload
 
 
+def _ebook_get_result(service: AcquisitionService, locator: str, format_name: str) -> tuple[dict, int]:
+    book_dir = service.ingest(locator)
+    manifest = json.loads((book_dir / "manifest.json").resolve().read_text(encoding="utf-8"))
+    raw_assets = manifest.get("metadata", {}).get("raw_assets", []) or []
+    file_ref = next((item.get("raw_ref") for item in raw_assets if item.get("name") == "ebook-file"), "")
+    payload = {
+        "status": "completed",
+        "title": manifest.get("title"),
+        "author": manifest.get("author"),
+        "book_id": manifest.get("book_id"),
+        "format": (manifest.get("metadata", {}) or {}).get("ebook_format", ""),
+        "manifest": str((book_dir / "manifest.json").resolve()),
+        "ebook_file": str((book_dir / file_ref).resolve()) if file_ref else "",
+        "size_bytes": (manifest.get("metadata", {}) or {}).get("ebook_size_bytes", 0),
+    }
+    return payload, 0
+
+
+def _run_ebook(args) -> int:
+    if args.ebook_action == "search":
+        payload = search_ebooks(
+            args.query,
+            sources=args.source or None,
+            limit=max(1, args.limit),
+            timeout=max(5.0, args.timeout),
+        )
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"电子书候选（{payload['result_count']}）：")
+            for index, item in enumerate(payload["results"], start=1):
+                print(
+                    f"  {index}. {item['title']} | {item['author'] or '作者未知'} | "
+                    f"{item['source']} | {','.join(item['formats'])} | {item['locator']}"
+                )
+            for error in payload["errors"]:
+                print(f"  提示（{error['source']}）：{error['error']}")
+        return 0 if payload["results"] else 1
+    if args.ebook_action == "get":
+        format_name = str(args.format or "").strip().lower()
+        payload, code = _ebook_get_result(AcquisitionService(Path(args.output)), args.locator, format_name)
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"已入库：{payload['title']}（{payload['format']}，{payload['size_bytes']} bytes）")
+            print(f"  manifest: {payload['manifest']}")
+            print(f"  电子书文件: {payload['ebook_file']}")
+        return code
+    if args.ebook_action == "add":
+        payload, code = _ebook_get_result(AcquisitionService(Path(args.output)), args.file, "")
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"已入库：{payload['title']}（{payload['format']}，{payload['size_bytes']} bytes）")
+            print(f"  manifest: {payload['manifest']}")
+            print(f"  电子书文件: {payload['ebook_file']}")
+        return code
+    return 2
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -297,6 +379,8 @@ def main(argv: list[str] | None = None) -> int:
             if not engine["installed"]:
                 print(f"  安装提示：{engine['install_hint']}")
         return 0
+    if args.command == "ebook":
+        return _run_ebook(args)
     if args.command == "inspect":
         payload = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
         summary = {

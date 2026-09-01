@@ -16,6 +16,7 @@
 - **宽松交付 + 显式警告**：缺章不吞结果，以结构化警告上报；严格完整性检查保留给验收场景
 - **追更**：`update` 按 manifest 记录的位置续抓新章节、重建导出，raw 缓存复用
 - **站点体检**：`doctor` 一键探测镜像站存活与引擎状态
+- **免费电子书源**：`ebook` 命令组——Project Gutenberg（稳定公版书源）+ Libgen（聚合离线库，多镜像 failover），单文件 EPUB/PDF/MOBI 本地入库
 - **进程内搜索**：无子进程开销，直接调上游搜索 API
 - **零版权门禁**：发现结果原样展示，用户自主决策；仅在实际获取/导出阶段报告访问问题
 
@@ -68,6 +69,9 @@ novel-acquire inspect ./library/<book>/manifest.json
 | `novel-acquire ingest <locator>` | 直接入库：本地路径 / 公开页面 / spirit 缓存 / `mirror://<site>/<book_path>` / `spirit://<site>/<book_id>` |
 | `novel-acquire update <manifest.json> [--json]` | 追更：续抓新章节并重建导出 |
 | `novel-acquire doctor [--json]` | 镜像站点体检 + 引擎状态 |
+| `novel-acquire ebook search <书名> [--source gutenberg|libgen] [--json]` | 搜索免费电子书源 |
+| `novel-acquire ebook get <gb://id | libgen://镜像/md5> [--format epub|txt|pdf|mobi] [--json]` | 下载电子书并入库 |
+| `novel-acquire ebook add <本机电子书文件> [--json]` | 本地 EPUB/PDF/MOBI 文件入库 |
 | `novel-acquire inspect <manifest.json>` | 打印存档摘要 |
 | `novel-acquire verify-live <sources...> [--ack-authorized]` | 双源验收门禁（严格模式） |
 

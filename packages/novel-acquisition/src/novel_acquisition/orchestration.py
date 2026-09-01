@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .adapters import (
+    EbookFileAdapter,
     GenericWebPageAdapter,
     LocalPathAdapter,
     MirrorWebAdapter,
@@ -53,6 +54,7 @@ def _default_acquisition_service_factory(
         output_root,
         adapters=[
             SpiritCachePathAdapter(),
+            EbookFileAdapter(),
             LocalPathAdapter(),
             SpiritNovelDownloaderAdapter(
                 max_chapters=max_chapters,

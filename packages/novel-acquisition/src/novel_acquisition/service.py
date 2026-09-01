@@ -4,6 +4,7 @@ from pathlib import Path
 
 from .adapters import (
     AcquisitionAdapter,
+    EbookFileAdapter,
     GenericWebPageAdapter,
     LocalPathAdapter,
     MirrorWebAdapter,
@@ -18,6 +19,7 @@ class AcquisitionService:
         self.output_root = output_root
         self.adapters = adapters if adapters is not None else [
             SpiritCachePathAdapter(),
+            EbookFileAdapter(),
             LocalPathAdapter(),
             SpiritNovelDownloaderAdapter(strict=False),
             MirrorWebAdapter(raw_root=output_root / "mirror-raw"),

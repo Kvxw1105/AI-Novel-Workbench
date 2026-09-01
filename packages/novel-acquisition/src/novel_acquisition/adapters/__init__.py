@@ -1,4 +1,5 @@
 from .base import AcquisitionAdapter, AdapterBook, RawAsset, RawChapter
+from .ebook_file import EbookFileAdapter
 from .local import LocalPathAdapter
 from .mirror import MirrorWebAdapter
 from .spirit import SpiritCachePathAdapter, SpiritNovelDownloaderAdapter
@@ -14,6 +15,7 @@ __all__ = [
     "SpiritNovelDownloaderAdapter",
     "SpiritEngineAdapter",
     "MirrorWebAdapter",
+    "EbookFileAdapter",
     "LocalPathAdapter",
     "GenericWebPageAdapter",
 ]
