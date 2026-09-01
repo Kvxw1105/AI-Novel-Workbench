@@ -272,6 +272,11 @@ class LibgenSource(EbookSource):
                 continue
             if not author and len(cells) > 1 and not cells[1].isdigit():
                 author = cells[1]
+            edition_match = re.search(r'href="(edition\.php\?id=\d+)"', row)
+            detail_url = (
+                f"{base}/{edition_match.group(1)}" if edition_match
+                else f"{base}/book/index.php?md5={md5}"
+            )
             mirror_link = _LIBGEN_MIRROR_LINK_RE.search(row)
             download_url = mirror_link.group(1) if mirror_link else ""
             results.append(
@@ -283,7 +288,7 @@ class LibgenSource(EbookSource):
                     formats=["epub", "pdf", "mobi", "txt"],
                     size="",
                     mirror=base,
-                    url=f"{base}/book/index.php?md5={md5}",
+                    url=detail_url,
                     locator=f"libgen://{urlparse(base).netloc}/{md5}",
                 )
             )
